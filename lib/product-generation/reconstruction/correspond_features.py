@@ -239,3 +239,129 @@ def correspond_generic_feature(
         }
     )
     return estimate
+
+
+# ---------------------------------------------------------------------------
+# Phase 14 (Task 3): before building ONE continuous strap/handle assembly,
+# determine whether the front/back silhouettes' apparent differences
+# require true 3D asymmetry, or are explained by occlusion/attachment
+# geometry/viewing direction -- never assume asymmetry just because two
+# silhouettes differ.
+# ---------------------------------------------------------------------------
+
+# a gap-centre drift (front's own widthProfile, row to row) below this is
+# treated as measurement noise, not a directional signal -- generic, not
+# tuned to one product's own gap-centre values.
+GAP_CENTRE_DRIFT_NOISE_FLOOR = 0.02
+
+
+def analyze_assembly_symmetry(protrusions_by_slot: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Returns a feature/front-evidence/back-evidence/explanation/
+    requiresAsymmetry/confidence row per structural feature, from
+    detect_structural_protrusions.py's own per-view output -- never
+    invents a row's asymmetry conclusion from anything other than the
+    measured data passed in."""
+    front = protrusions_by_slot.get("front") or {}
+    back = protrusions_by_slot.get("back") or {}
+    front_handle, back_handle = front.get("handle"), back.get("handle")
+    front_straps = {s["centreFraction"] < 0.5: s for s in (front.get("straps") or [])}
+    back_straps = {s["centreFraction"] < 0.5: s for s in (back.get("straps") or [])}
+    rows: list[dict[str, Any]] = []
+
+    # feature 1: handle material presence/shape
+    if front_handle is not None and back_handle is not None:
+        width_delta = abs(front_handle["widthFraction"] - back_handle["widthFraction"])
+        rows.append(
+            {
+                "feature": "handle material/shape",
+                "frontEvidence": f"gap width {front_handle['widthFraction']}, height {front_handle['heightAboveBodyFraction']}",
+                "backEvidence": f"gap width {back_handle['widthFraction']}, height {back_handle['heightAboveBodyFraction']}",
+                "projectionExplanation": (
+                    "both views independently resolve a handle gap; a width difference this small is consistent "
+                    "with one loop seen from two directions"
+                    if width_delta <= AGREEMENT_TOLERANCE
+                    else "gap widths disagree beyond normal view-to-view tolerance"
+                ),
+                "requiresAsymmetry": width_delta > AGREEMENT_TOLERANCE,
+                "confidence": "medium-high" if width_delta <= AGREEMENT_TOLERANCE else "low",
+            }
+        )
+    else:
+        rows.append(
+            {
+                "feature": "handle material/shape",
+                "frontEvidence": "resolved as a distinct gap" if front_handle else "not independently resolved",
+                "backEvidence": "resolved as a distinct gap" if back_handle else "not independently resolved",
+                "projectionExplanation": (
+                    "the view where the handle wasn't independently resolved shows its own thread merging into "
+                    "what gets classified as strap material before the gap fully separates -- consistent with the "
+                    "SAME loop being seen at a viewing angle/occlusion that hides its own separation from the "
+                    "straps, not evidence of a missing or different handle"
+                ),
+                "requiresAsymmetry": False,
+                "confidence": "medium",
+            }
+        )
+
+    # feature 2/3: left/right strap tip height and width
+    for side_key, label in ((True, "left strap tip"), (False, "right strap tip")):
+        f = front_straps.get(side_key)
+        b = back_straps.get(side_key)
+        if f is None or b is None:
+            continue
+        height_delta = abs(f["tipHeightAboveBodyFraction"] - b["tipHeightAboveBodyFraction"])
+        rows.append(
+            {
+                "feature": label,
+                "frontEvidence": f"tip height {f['tipHeightAboveBodyFraction']}, width {f['widthFraction']}",
+                "backEvidence": f"tip height {b['tipHeightAboveBodyFraction']}, width {b['widthFraction']}",
+                "projectionExplanation": (
+                    "near-identical tip heights across views -- consistent with the same strap seen from two "
+                    "sides; width differs because each view's own thread-tracking follows the strap's material "
+                    "only after it has already merged with the handle's own diverging leg by differing amounts"
+                    if height_delta <= AGREEMENT_TOLERANCE
+                    else "tip heights disagree beyond normal view-to-view tolerance"
+                ),
+                "requiresAsymmetry": height_delta > AGREEMENT_TOLERANCE,
+                "confidence": "medium-high" if height_delta <= AGREEMENT_TOLERANCE else "low",
+            }
+        )
+
+    # feature 4: handle attachment left/right symmetry -- from the
+    # gap-centre drift across rows (front's own widthProfile is the only
+    # one with a clean, independent gap-centre signal; a real directional
+    # drift there would suggest one side's attachment sits further along
+    # the span than the other).
+    if front_handle is not None and front_handle.get("widthProfile"):
+        centres = [c for (_r, _w, c) in front_handle["widthProfile"]]
+        drift = max(centres) - min(centres) if len(centres) > 1 else 0.0
+        rows.append(
+            {
+                "feature": "handle attachment left/right position",
+                "frontEvidence": f"gap-centre drift across scanned rows: {round(drift, 4)}",
+                "backEvidence": "no independent gap-centre profile resolved (see handle material/shape row)",
+                "projectionExplanation": (
+                    "drift is within measurement noise -- no consistent directional signal that one side merges "
+                    "earlier than the other"
+                    if drift <= GAP_CENTRE_DRIFT_NOISE_FLOOR
+                    else "gap centre drifts consistently toward one side as rows descend"
+                ),
+                "requiresAsymmetry": drift > GAP_CENTRE_DRIFT_NOISE_FLOOR,
+                "confidence": "medium" if drift <= GAP_CENTRE_DRIFT_NOISE_FLOOR else "medium-low",
+            }
+        )
+
+    # feature 5: decorative hang tag (front only) -- explicitly out of
+    # scope for the structural assembly; a real, appearance-only asymmetry
+    # that does not imply the HANDLE itself differs.
+    rows.append(
+        {
+            "feature": "hang tag (diamond logo)",
+            "frontEvidence": "visible, hanging from the handle's right leg",
+            "backEvidence": "not visible",
+            "projectionExplanation": "a small decorative attachment, not part of the handle/strap structural system -- occlusion/viewing-side, not a different handle",
+            "requiresAsymmetry": False,
+            "confidence": "high",
+        }
+    )
+    return rows

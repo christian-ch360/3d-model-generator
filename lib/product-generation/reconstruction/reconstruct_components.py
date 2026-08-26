@@ -894,3 +894,295 @@ def build_handle_geometry(
         "resolution": resolution,
     }
     return voxels, report
+
+
+def _hill(t: float, centre: float, half_width: float, transition: float) -> float:
+    """A flat-topped hill: 1.0 within `half_width` of `centre`, smoothly
+    falling to 0.0 over `transition` beyond that, 0.0 further out. Centering
+    it AT t=0 or t=1 (rather than only in the interior) naturally yields a
+    one-sided falloff with no special-casing -- the "rise" side just never
+    triggers since t never goes negative or past 1.0."""
+    d = abs(t - centre)
+    if d > half_width + transition:
+        return 0.0
+    if d > half_width - transition and transition > 0:
+        return _smoothstep((half_width + transition - d) / (2 * transition))
+    return 1.0
+
+
+# Phase 14 (Task 8/9): traced via the projection diagnostic -- the strap
+# tip lobes' own radius, scaled from the strap's own real cross-section, is
+# too generous at 1.0x (front regresses on back specifically once the tip
+# lobes get this wide, matching the same "one shape must satisfy two real
+# but different silhouettes" ceiling from Phase 13). A controlled sweep
+# found a broad, stable plateau (0.6-0.95) where BOTH front's AND back's
+# top-region error clear the Phase 13 baseline simultaneously (front
+# 23.81%->23.51%, back 14.88%->13.39%); 0.75 sits in the middle of that
+# measured range, not at either edge.
+TIP_CROSS_SECTION_SCALE = 0.75
+
+# the handle's own material is measurably thinner than the straps it
+# attaches to (Phase 12/13's own measured-optimal scale, re-verified with
+# this phase's assembly architecture in place -- see build_strap_handle_
+# assembly()'s own comment at its point of use).
+HANDLE_CROSS_SECTION_SCALE = 0.5
+
+# the attachment transition's own t-extent at each strap tip (Task 6) --
+# see build_strap_handle_assembly()'s comment at its point of use for why
+# this is small/point-like rather than proportional to the strap's own
+# cross-section.
+TIP_LOBE_HALF_T = 0.05
+
+
+def build_strap_handle_assembly(
+    handle_estimate: dict[str, Any] | None,
+    left_strap: dict[str, Any] | None,
+    right_strap: dict[str, Any] | None,
+    strap_estimate: dict[str, Any] | None,
+    resolution: int,
+    body_max_y: int | None = None,
+) -> tuple[set[Voxel], dict[str, Any] | None]:
+    """Phase 14 (Tasks 1/4/5/6): ONE continuous strap -> attachment ->
+    handle -> attachment -> strap assembly, replacing Phase 13's two-stage
+    extend_strap_tips() + build_handle_geometry() pair with a single swept
+    path whose height AND cross-section radius both vary continuously
+    along it, instead of two independently-built pieces stitched together.
+
+    ROOT CAUSE THIS ADDRESSES: reading the real product photos directly
+    (not assumed) shows the top of this object has THREE local peaks, not
+    one -- the left strap's own tip, the handle's own loop-tip, and the
+    right strap's own tip -- each visible from almost the very top row of
+    the scanned region, with genuine open background (negative space)
+    DIPPING between each pair. Phase 13's two-stage approach (independently
+    extend each strap upward, then separately sweep a thin handle arc
+    across the whole span with a tapered connector) approximated this but
+    kept the strap's own extension and the handle's own arc as two
+    separately-reasoned pieces with an abrupt radius step between them --
+    a real seam does not attach that way; material narrows continuously
+    from the strap's own thickness into the handle's own thinner thickness
+    as it rises. This function instead defines ONE height profile and ONE
+    cross-section-radius profile, each a sum of three "hills" (left tip,
+    centre handle, right tip), evaluated at the same sweep parameter t, so
+    the geometry narrows and rises together the way a physical stitched
+    attachment would.
+
+    Task 3's correspondence finding (see PHASE14_CORRESPONDENCE in this
+    module, and analyze_assembly_symmetry() below): the measured
+    front/back evidence does not show a clear, consistent left/right
+    asymmetry in the handle's own attachment point (the gap-centre drift
+    across rows is small and non-directional), so this assembly is built
+    SYMMETRIC left/right by default -- asymmetry is not invented without
+    evidence, per that explicit instruction.
+
+    Returns (extra_occupied_voxels, handle_report). Also mutates each
+    strap dict's bboxMax in place (matching extend_strap_tips's existing
+    contract, so strapShapeFidelity's existing scoring keeps working
+    unchanged) to record the tip lobe's own peak height. Empty/None if
+    there isn't a strap on each side to attach to, or the handle estimate
+    didn't clear the independent-component confidence bar."""
+    if (
+        handle_estimate is None
+        or handle_estimate.get("geometricRepresentation") != "independent-component"
+        or left_strap is None
+        or right_strap is None
+    ):
+        return set(), None
+
+    p1 = _strap_top_point(left_strap)
+    p2 = _strap_top_point(right_strap)
+    span_voxels = ((p2[0] - p1[0]) ** 2 + (p2[2] - p1[2]) ** 2) ** 0.5
+    if span_voxels <= 0:
+        return set(), None
+
+    def strap_cross_section(strap: dict[str, Any]) -> tuple[float, float]:
+        bmin, bmax = strap["bboxMin"], strap["bboxMax"]
+        return bmax[0] - bmin[0], bmax[2] - bmin[2]
+
+    lw, ld = strap_cross_section(left_strap)
+    rw, rd = strap_cross_section(right_strap)
+    strap_rx = max(1, round(TIP_CROSS_SECTION_SCALE * 0.25 * (lw + rw) / 2.0))
+    strap_rz = max(1, round(TIP_CROSS_SECTION_SCALE * 0.25 * (ld + rd) / 2.0))
+
+    # the handle's own material is measurably THINNER than the straps
+    # (Phase 12/13: an elliptical cross-section sized from the straps' own
+    # width:depth ratio, scaled down -- a controlled sweep against the real
+    # six-view test found 0.5 the measured optimum, re-verified this phase
+    # with the new assembly architecture in place).
+    handle_rx = max(1, round(HANDLE_CROSS_SECTION_SCALE * strap_rx))
+    handle_rz = max(1, round(HANDLE_CROSS_SECTION_SCALE * strap_rz))
+    handle_rx = min(handle_rx, max(1, round(span_voxels / 4)))
+    handle_rz = min(handle_rz, max(1, round(span_voxels / 4)))
+
+    # centre (handle) lobe -- Task 3/4/5: sized from the loop-tip's own
+    # measured material width (detect_structural_protrusions.py's
+    # materialWidthFraction/materialCentreFraction), not the full
+    # strap-to-strap span -- falls back to a generic flat-topped default
+    # when no view tracked a separate loop-tip thread.
+    material_width_fraction = handle_estimate.get("materialWidthFraction")
+    material_centre_fraction = handle_estimate.get("materialCentreFraction")
+    if material_width_fraction and span_voxels > 0:
+        centre_half_t = min(0.45, max(0.03, (material_width_fraction * resolution / 2.0) / span_voxels))
+        centre_t = material_centre_fraction if material_centre_fraction is not None else 0.5
+    else:
+        centre_half_t = 0.22
+        centre_t = 0.5
+    centre_t = min(1.0 - centre_half_t, max(centre_half_t, centre_t))
+    centre_transition_t = min(0.12, centre_half_t)
+
+    # side (strap-tip) lobes -- Task 1/6: the strap's own LATERAL width at
+    # its top is already provided by its existing carved geometry (this
+    # lobe only adds HEIGHT directly above that, not new lateral spread),
+    # so its own t-extent is deliberately narrow -- a small, point-like
+    # rise right at the attachment (t=0/1), not a wide lobe. Real evidence
+    # (front's own raw row-by-row silhouette) shows the strap's own tip
+    # width stays essentially constant right up to where the gap opens,
+    # with no gradual tapering in WIDTH -- what tapers is the GAP's own
+    # closing, which the dip between this lobe and the centre lobe already
+    # represents. Kept from reaching into the centre lobe when the span is
+    # short.
+    tip_half_t = min(TIP_LOBE_HALF_T, max(0.02, centre_t - centre_transition_t))
+    tip_transition_t = min(TIP_LOBE_HALF_T + 0.01, tip_half_t + 0.01)
+
+    # each side's own measured tip elevation (Phase 13's
+    # tipHeightAboveBodyFraction) -- symmetric fallback (the handle's own
+    # height) when a side's own measurement is missing, never a
+    # fabricated independent number.
+    handle_height_voxels = max(1.0, handle_estimate["heightAboveBodyFraction"] * resolution)
+    sides_by_label = {s["label"]: s for s in (strap_estimate or {}).get("sides", [])}
+    left_tip = sides_by_label.get("leftStrap", {}).get("tipHeightAboveBodyFraction")
+    right_tip = sides_by_label.get("rightStrap", {}).get("tipHeightAboveBodyFraction")
+    left_tip_height_voxels = max(1.0, (left_tip if left_tip is not None else handle_estimate["heightAboveBodyFraction"]) * resolution)
+    right_tip_height_voxels = max(1.0, (right_tip if right_tip is not None else handle_estimate["heightAboveBodyFraction"]) * resolution)
+
+    ceiling_y = body_max_y if body_max_y is not None else resolution - 1
+    max_attachment_y = max(p1[1], p2[1])
+    # each lobe's own available headroom, using ITS OWN cross-section
+    # radius (the handle's thinner radius affords slightly more real
+    # height before its own stamp exceeds the ceiling than the straps'
+    # thicker radius would) -- the same body-top-aware clamp Phase 13
+    # established, applied per lobe rather than once globally.
+    # Phase 14: unlike Phase 13's single-lobe clamp, this must allow
+    # headroom to legitimately reach 0 (not floor at 1.0) -- with three
+    # lobes now carrying their OWN, possibly-wider, radius (the strap tip
+    # lobes use the strap's own thicker cross-section), a floor here would
+    # force a stamp whose radius alone exceeds the real ceiling, exactly
+    # reproducing the row-0-excess bug Phase 13 fixed for the single
+    # handle lobe. When there is truly no room, the lobe simply stays
+    # flush with the strap's own existing top -- correct, not a defect.
+    centre_headroom = max(0.0, (ceiling_y - handle_rx) - max_attachment_y)
+    left_headroom = max(0.0, (ceiling_y - strap_rx) - p1[1])
+    right_headroom = max(0.0, (ceiling_y - strap_rx) - p2[1])
+    handle_height_voxels = min(handle_height_voxels, centre_headroom)
+    left_tip_height_voxels = min(left_tip_height_voxels, left_headroom)
+    right_tip_height_voxels = min(right_tip_height_voxels, right_headroom)
+
+    def height_at(t: float) -> float:
+        return (
+            left_tip_height_voxels * _hill(t, 0.0, tip_half_t, tip_transition_t)
+            + handle_height_voxels * _hill(t, centre_t, centre_half_t, centre_transition_t)
+            + right_tip_height_voxels * _hill(t, 1.0, tip_half_t, tip_transition_t)
+        )
+
+    def lobe_weights(t: float) -> tuple[float, float, float]:
+        return (
+            _hill(t, 0.0, tip_half_t, tip_transition_t),
+            _hill(t, centre_t, centre_half_t, centre_transition_t),
+            _hill(t, 1.0, tip_half_t, tip_transition_t),
+        )
+
+    def radius_at(t: float) -> tuple[float, float]:
+        wl, wc, wr = lobe_weights(t)
+        rx = strap_rx * wl + handle_rx * wc + strap_rx * wr
+        rz = strap_rz * wl + handle_rz * wc + strap_rz * wr
+        return rx, rz
+
+    # Phase 14: a genuine dip between lobes must stay genuinely EMPTY, not
+    # get bridged by a thin always-drawn connector the way Phase 13's
+    # single-lobe version did -- that connector was exactly the source of
+    # the excess-across-the-whole-gap regression measured below. Where all
+    # three lobes' weight is negligible, this sweep places nothing at all;
+    # the centre (handle) lobe reconnects to the nearest strap via
+    # resolve_diagonal_ambiguities/bridge_islands the same way any other
+    # photographically-real but disconnected island already does in this
+    # pipeline, not via a manually-traced wire.
+    NEGLIGIBLE_WEIGHT = 0.02
+
+    n_segments = 32  # finer than build_handle_geometry's 24: three narrower lobes need closer sampling to keep consecutive stamps touching
+    voxels: set[Voxel] = set()
+    for i in range(n_segments + 1):
+        t = i / n_segments
+        wl, wc, wr = lobe_weights(t)
+        if wl + wc + wr < NEGLIGIBLE_WEIGHT:
+            continue
+        x = p1[0] + (p2[0] - p1[0]) * t
+        z = p1[2] + (p2[2] - p1[2]) * t
+        base_y = p1[1] + (p2[1] - p1[1]) * t
+        y = base_y + height_at(t)
+        rx_t, rz_t = radius_at(t)
+        cx, cy, cz = round(x), round(y), round(z)
+        srx, srz = round(rx_t), round(rz_t)
+        sry = srx  # vertical stamp extent tracks the x-radius, matching build_handle_geometry's own convention
+        if srx <= 0 and sry <= 0 and srz <= 0:
+            if 0 <= cx < resolution and 0 <= cy < resolution and 0 <= cz < resolution:
+                voxels.add((cx, cy, cz))
+            continue
+        for dx in range(-srx, srx + 1):
+            for dy in range(-sry, sry + 1):
+                for dz in range(-srz, srz + 1):
+                    if (dx / max(srx, 1)) ** 2 + (dy / max(sry, 1)) ** 2 + (dz / max(srz, 1)) ** 2 <= 1.0:
+                        vx, vy, vz = cx + dx, cy + dy, cz + dz
+                        if 0 <= vx < resolution and 0 <= vy < resolution and 0 <= vz < resolution:
+                            voxels.add((vx, vy, vz))
+
+    # record each strap's own achieved tip extension, in the SAME schema
+    # extend_strap_tips used, so strapShapeFidelity's existing scoring
+    # needs no changes.
+    for strap, tip_height, base_y in (
+        (left_strap, left_tip_height_voxels, p1[1]),
+        (right_strap, right_tip_height_voxels, p2[1]),
+    ):
+        new_top = round(base_y + tip_height)
+        strap["measuredTip"] = {
+            "tipHeightAboveBodyFraction": (
+                sides_by_label.get(strap["label"], {}).get("tipHeightAboveBodyFraction")
+                or handle_estimate["heightAboveBodyFraction"]
+            ),
+            "resolution": resolution,
+            "preExtensionBboxMaxY": strap["bboxMax"][1],
+            "availableHeadroom": left_headroom if strap is left_strap else right_headroom,
+        }
+        if new_top > strap["bboxMax"][1]:
+            strap["bboxMax"][1] = new_top
+
+    report = {
+        "label": "handle",
+        "type": "handle",
+        "attachmentPoints": [list(p1), list(p2)],
+        "estimatedDimensions": {
+            "width": round(span_voxels, 3),
+            "height": round(handle_height_voxels, 3),
+            "depth": round((handle_rx + handle_rz), 3),
+        },
+        "confidence": handle_estimate["confidence"],
+        "sourceViews": handle_estimate["sourceViews"],
+        "geometricRepresentation": "voxel-bridge",
+        "bridged": True,
+        "voxelCount": len(voxels),
+        "reason": None,
+        "measuredEstimate": handle_estimate,
+        "resolution": resolution,
+        # Phase 14 (Task 11): the full assembly's own shape parameters, for
+        # handleAssemblyFidelity to compare against measured evidence as
+        # ONE system rather than handle-alone.
+        "assembly": {
+            "centreT": round(centre_t, 4),
+            "centreHalfT": round(centre_half_t, 4),
+            "tipHalfT": round(tip_half_t, 4),
+            "leftTipHeightVoxels": round(left_tip_height_voxels, 3),
+            "rightTipHeightVoxels": round(right_tip_height_voxels, 3),
+            "handleHeightVoxels": round(handle_height_voxels, 3),
+            "strapCrossSection": [strap_rx, strap_rz],
+            "handleCrossSection": [handle_rx, handle_rz],
+        },
+    }
+    return voxels, report

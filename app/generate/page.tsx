@@ -506,6 +506,12 @@ export default function GeneratePage() {
                         ? result.reconstructionFidelity.topStructureFidelity.reason ?? "n/a"
                         : `${(result.reconstructionFidelity.topStructureFidelity.score * 100).toFixed(1)}%`}
                     </li>
+                    <li>
+                      Handle assembly fidelity (complete system):{" "}
+                      {result.reconstructionFidelity.handleAssemblyFidelity.score == null
+                        ? result.reconstructionFidelity.handleAssemblyFidelity.reason ?? "n/a"
+                        : `${(result.reconstructionFidelity.handleAssemblyFidelity.score * 100).toFixed(1)}%`}
+                    </li>
                   </ul>
                 </div>
               )}

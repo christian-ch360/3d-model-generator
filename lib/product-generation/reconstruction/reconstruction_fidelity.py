@@ -394,6 +394,71 @@ def score_top_structure_fidelity(diagnostic: dict[str, Any] | None) -> dict[str,
     return {"topRegionErrorByView": {k: round(v, 4) for k, v in errors.items()}, "score": round(max(0.0, 1.0 - avg_error), 4)}
 
 
+def score_handle_assembly_fidelity(
+    carve_summary: dict[str, Any], negative_space_fidelity: dict[str, Any]
+) -> dict[str, Any]:
+    """Phase 14 (Task 11): evaluates the COMPLETE strap/handle/attachment
+    system as one thing, not just the handle alone -- a model can detect
+    the right components (high handleRecovery/strapRecovery confidence)
+    while still building their combined geometry wrong (Phase 13's own
+    handleShapeFidelity=0.127 on an otherwise "detected, reconstructed"
+    handle is exactly that case). Combines two independently-measured
+    halves: (a) how much of EACH lobe's own measured target height (left
+    strap tip, handle centre, right strap tip) actually got built, capped
+    at 1.0 so realizing MORE than measured doesn't inflate the score, and
+    (b) the existing negative-space fidelity (is the real background
+    between the lobes still background, not filled solid). Neither half
+    is handle-detection confidence -- both ask "does the built shape
+    match the evidence", the same standard the other Phase 13/14 shape
+    metrics use."""
+    handle = next((c for c in carve_summary.get("components", []) if c.get("label") == "handle"), None)
+    if handle is None or handle.get("geometricRepresentation") != "voxel-bridge":
+        return {"score": 0.0, "reason": "no reconstructed handle/strap assembly to evaluate"}
+    assembly = handle.get("assembly")
+    if not assembly:
+        return {"score": None, "reason": "handle was built by the single-lobe path, not the Phase 14 assembly"}
+
+    straps = {c["label"]: c for c in carve_summary.get("components", []) if c.get("label") in ("leftStrap", "rightStrap")}
+    realization_ratios: list[float] = []
+    per_lobe: dict[str, Any] = {}
+    for label, built_key in (("leftStrap", "leftTipHeightVoxels"), ("rightStrap", "rightTipHeightVoxels")):
+        strap = straps.get(label)
+        measured_tip = (strap or {}).get("measuredTip") or {}
+        measured_fraction = measured_tip.get("tipHeightAboveBodyFraction")
+        resolution = measured_tip.get("resolution")
+        built_height = assembly.get(built_key)
+        if measured_fraction is None or not resolution or built_height is None:
+            continue
+        measured_height = measured_fraction * resolution
+        ratio = min(1.0, built_height / measured_height) if measured_height > 0 else 1.0
+        realization_ratios.append(ratio)
+        per_lobe[label] = {"measuredHeightVoxels": round(measured_height, 3), "builtHeightVoxels": built_height, "ratio": round(ratio, 4)}
+
+    handle_measured = handle.get("measuredEstimate") or {}
+    handle_resolution = handle.get("resolution")
+    handle_built = assembly.get("handleHeightVoxels")
+    if handle_measured.get("heightAboveBodyFraction") is not None and handle_resolution and handle_built is not None:
+        measured_height = handle_measured["heightAboveBodyFraction"] * handle_resolution
+        ratio = min(1.0, handle_built / measured_height) if measured_height > 0 else 1.0
+        realization_ratios.append(ratio)
+        per_lobe["handle"] = {"measuredHeightVoxels": round(measured_height, 3), "builtHeightVoxels": handle_built, "ratio": round(ratio, 4)}
+
+    if not realization_ratios:
+        return {"score": None, "reason": "no lobe had both a measured target and a built height to compare"}
+    shape_realization = sum(realization_ratios) / len(realization_ratios)
+    neg_space_score = negative_space_fidelity.get("score")
+    if neg_space_score is None:
+        overall = shape_realization
+    else:
+        overall = 0.5 * shape_realization + 0.5 * neg_space_score
+    return {
+        "perLobe": per_lobe,
+        "shapeRealization": round(shape_realization, 4),
+        "negativeSpaceScore": neg_space_score,
+        "score": round(overall, 4),
+    }
+
+
 def score_surface_feature_recovery(carve_summary: dict[str, Any]) -> dict[str, Any]:
     """Fraction of the expected high-confidence surface features (zipper,
     flap/pocket panel seam) that extract_surface_features.py detected AND
@@ -488,6 +553,7 @@ def compute_fidelity(
     handle_negative_space_fidelity = score_handle_negative_space_fidelity(silhouette)
     strap_shape_fidelity = score_strap_shape_fidelity(carve_summary)
     top_structure_fidelity = score_top_structure_fidelity(silhouette)
+    handle_assembly_fidelity = score_handle_assembly_fidelity(carve_summary, handle_negative_space_fidelity)
 
     composite = (
         WEIGHTS["silhouette"] * silhouette["meanIoU"]
@@ -510,6 +576,7 @@ def compute_fidelity(
         "handleNegativeSpaceFidelity": handle_negative_space_fidelity,
         "strapShapeFidelity": strap_shape_fidelity,
         "topStructureFidelity": top_structure_fidelity,
+        "handleAssemblyFidelity": handle_assembly_fidelity,
         "multiViewConsistency": consistency,
         "compositeScore": round(composite * 100, 1),
     }

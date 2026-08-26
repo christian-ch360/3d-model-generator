@@ -104,9 +104,9 @@ from reconstruct_components import (  # noqa: E402
     apply_surface_displacement,
     bridge_islands,
     build_handle_geometry,
+    build_strap_handle_assembly,
     classify_components,
     correlate_surface_features,
-    extend_strap_tips,
     summarize_surface_features,
 )
 from extract_surface_features import GEOMETRY_CONFIDENCE_THRESHOLD  # noqa: E402
@@ -277,25 +277,32 @@ def carve(
                 component["sourceViews"] = side["sourceViews"]
         body_max_y = max((v[1] for v in occupied), default=resolution - 1)
 
-        # Phase 13 (Task 5/7): the straps' own tips read as elevated in the
-        # real photo well above where the carved voxel island's own bbox
-        # ends -- extending them (at their OWN cross-section, not the
-        # handle's) before the handle attaches, so the handle's attachment
-        # points reflect the strap's real measured top, not a stale one.
-        strap_tip_voxels = extend_strap_tips(left_strap, right_strap, strap_estimate, resolution, body_max_y)
-        if strap_tip_voxels:
-            occupied |= strap_tip_voxels
-            occupied, extra_bridged = resolve_diagonal_ambiguities(occupied, resolution)
-            diagonal_ambiguities_resolved += extra_bridged
-            body_max_y = max((v[1] for v in occupied), default=resolution - 1)
-
-        handle_voxels, handle_report = build_handle_geometry(
-            handle_estimate, left_strap, right_strap, resolution, body_max_y=body_max_y
+        # Phase 14 (Task 1/4/5/6): ONE continuous strap -> attachment ->
+        # handle -> attachment -> strap assembly, replacing Phase 13's
+        # separate extend_strap_tips() + build_handle_geometry() pair --
+        # see build_strap_handle_assembly()'s docstring for the real-photo
+        # evidence (three local peaks, not one) this architecture is built
+        # from.
+        assembly_voxels, handle_report = build_strap_handle_assembly(
+            handle_estimate, left_strap, right_strap, strap_estimate, resolution, body_max_y=body_max_y
         )
+        handle_voxels = assembly_voxels
         if handle_voxels:
             occupied |= handle_voxels
             occupied, extra_bridged = resolve_diagonal_ambiguities(occupied, resolution)
             diagonal_ambiguities_resolved += extra_bridged
+            # Phase 14: the assembly's own genuine dips (real negative
+            # space between the strap-tip and handle lobes) can leave the
+            # handle's own centre lobe disconnected from the rest by more
+            # than a diagonal touch -- bridged the same way any other
+            # photographically-real but disconnected island already is in
+            # this pipeline (Phase 9's own mechanism), not by a manually
+            # traced connector that would refill the very negative space
+            # this architecture exists to preserve.
+            occupied, extra_assembly_bridges = bridge_islands(occupied, resolution)
+            if extra_assembly_bridges:
+                occupied, extra_bridged = resolve_diagonal_ambiguities(occupied, resolution)
+                diagonal_ambiguities_resolved += extra_bridged
         if handle_report:
             labeled_components.append(handle_report)
         elif handle_estimate is not None:

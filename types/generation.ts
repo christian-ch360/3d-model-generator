@@ -290,9 +290,21 @@ export interface ReconstructionFidelity {
     score: number | null;
     reason?: string;
   };
+  /** Phase 14: evaluates the COMPLETE strap/handle/attachment system as
+   * one thing (not just the handle alone) -- a model can detect the
+   * right components while still building their combined geometry wrong,
+   * which is exactly what a low handleShapeFidelity alongside a high
+   * handleRecovery confidence means. Not part of the composite. */
+  handleAssemblyFidelity: {
+    perLobe?: Record<string, { measuredHeightVoxels: number; builtHeightVoxels: number; ratio: number }>;
+    shapeRealization?: number;
+    negativeSpaceScore?: number | null;
+    score: number | null;
+    reason?: string;
+  };
   /** 0-100. Composite of the five WEIGHTED sub-scores above (silhouette/
    * proportion/componentRecovery/surfaceFeatureRecovery/consistency) --
-   * handle/strap/frontStructure recovery and the four Phase 13 fidelity
+   * handle/strap/frontStructure recovery and the Phase 13/14 fidelity
    * metrics above are diagnostic only. */
   compositeScore: number;
 }
