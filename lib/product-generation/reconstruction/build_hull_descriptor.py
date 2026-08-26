@@ -40,28 +40,17 @@ construction (up to the averaging Phase 3 does between paired axes).
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import sys
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _shared import unpack_bits  # noqa: E402
+
 MASK_SIZE = 48
 HULL_RESOLUTION = 24
 DEFAULT_CONFIDENCE = 0.7
-
-
-def unpack_bits(data_b64: str, width: int, height: int) -> list[list[bool]]:
-    raw = base64.b64decode(data_b64)
-    grid: list[list[bool]] = []
-    for gy in range(height):
-        row: list[bool] = []
-        for gx in range(width):
-            index = gy * width + gx
-            on = (raw[index // 8] >> (index % 8)) & 1 == 1
-            row.append(on)
-        grid.append(row)
-    return grid
 
 
 def crop_and_resample_mask(record: dict[str, Any], mask_size: int) -> list[str]:

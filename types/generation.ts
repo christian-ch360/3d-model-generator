@@ -34,6 +34,18 @@ export interface ViewSilhouette {
   recordPath: string;
 }
 
+/** Phase 5 output (lib/product-generation/reconstruction/detect_components.py):
+ * an unlabeled region of this view's silhouette that a morphological
+ * opening couldn't explain as part of the main body -- typically a strap,
+ * handle, or other thin protrusion. This is NOT a semantic classification:
+ * nothing here says what the region is, only that its geometry is thin
+ * enough, relative to the object's own bounding box, to be distinct. */
+export interface ComponentCandidate {
+  areaFraction: number;
+  bboxNormalized: { x: number; y: number; width: number; height: number };
+  centroidNormalized: { x: number; y: number };
+}
+
 /** The deterministic per-view verdict from probe_image.py +
  * check_reference_admission.py -- never fabricated, always the real
  * script output for that specific uploaded view. */
@@ -45,6 +57,9 @@ export interface ViewValidation {
   /** Present once Phase 2 (silhouette extraction) has run for this
    * (admitted) view. */
   silhouette?: ViewSilhouette;
+  /** Present once Phase 5 (structural component detection) has run for
+   * this (admitted) view. */
+  componentCandidates?: ComponentCandidate[];
 }
 
 /** Phase 3 output (lib/product-generation/reconstruction/align_views.py):
@@ -106,7 +121,8 @@ export type MultiViewGenerationStage =
   | "silhouette-extraction-failed" // an admitted view's silhouette extraction crashed unexpectedly
   | "alignment-failed" // view alignment / dimension estimation crashed unexpectedly
   | "hull-carve-failed" // descriptor building or visual-hull carving crashed unexpectedly
-  | "hull-carved"; // every required (and any provided optional) view was processed through silhouette extraction, alignment, AND a real visual-hull mesh was carved -- mesh validation/smoothing and Three.js viewer integration aren't built yet
+  | "component-detection-failed" // structural component candidate detection crashed unexpectedly
+  | "components-detected"; // every required (and any provided optional) view was processed through silhouette extraction, alignment, visual-hull carving, AND structural component candidate detection -- mesh validation/smoothing and Three.js viewer integration aren't built yet
 
 export interface MultiViewGenerationResult {
   /** Stable id derived from the content of every provided view, in a fixed

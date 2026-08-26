@@ -77,14 +77,17 @@ export default function GeneratePage() {
     if (canBuild) selected = "done";
     else if (providedRequiredCount > 0) selected = "active";
 
-    const pastValidationStages = new Set(["silhouette-extraction-failed", "alignment-failed", "hull-carve-failed", "hull-carved"]);
-    const pastSilhouettesStages = new Set(["alignment-failed", "hull-carve-failed", "hull-carved"]);
-    const pastAlignmentStages = new Set(["hull-carve-failed", "hull-carved"]);
+    // Rather than enumerating every terminal stage name at each checklist
+    // step, use the presence of the field that step's phase produces --
+    // it's automatically correct as later phases add more stages.
+    const reachedValidation = !!result && result.stage !== "awaiting-views" && result.stage !== "views-rejected";
+    const reachedAlignment = !!result?.alignment;
+    const reachedHull = !!result?.hull;
 
     let validated: StageState = "pending";
     let validatedDetail: string | undefined;
     if (status === "working") validated = "active";
-    else if (result && pastValidationStages.has(result.stage)) validated = "done";
+    else if (reachedValidation) validated = "done";
     else if (result?.stage === "views-rejected") {
       validated = "failed";
       const rejected = REQUIRED_VIEW_SLOTS.filter((slot) => result.views[slot] && !result.views[slot]!.admitted);
@@ -93,7 +96,7 @@ export default function GeneratePage() {
 
     let silhouettes: StageState = "pending";
     let silhouettesDetail: string | undefined;
-    if (result && pastSilhouettesStages.has(result.stage)) silhouettes = "done";
+    if (reachedAlignment) silhouettes = "done";
     else if (result?.stage === "silhouette-extraction-failed") {
       silhouettes = "failed";
       silhouettesDetail = result.message;
@@ -101,7 +104,7 @@ export default function GeneratePage() {
 
     let aligned: StageState = "pending";
     let alignedDetail: string | undefined;
-    if (result && pastAlignmentStages.has(result.stage)) aligned = "done";
+    if (reachedAlignment) aligned = "done";
     else if (result?.stage === "alignment-failed") {
       aligned = "failed";
       alignedDetail = result.message;
@@ -109,11 +112,19 @@ export default function GeneratePage() {
 
     let hullCarved: StageState = "pending";
     let hullCarvedDetail: string | undefined;
-    if (result?.stage === "hull-carved") hullCarved = "done";
+    if (reachedHull) hullCarved = "done";
     else if (result?.stage === "hull-carve-failed") {
       hullCarved = "failed";
       hullCarvedDetail = result.message;
     } else if (status === "working") hullCarved = "active";
+
+    let componentsDetected: StageState = "pending";
+    let componentsDetectedDetail: string | undefined;
+    if (result?.stage === "components-detected") componentsDetected = "done";
+    else if (result?.stage === "component-detection-failed") {
+      componentsDetected = "failed";
+      componentsDetectedDetail = result.message;
+    } else if (status === "working") componentsDetected = "active";
 
     return [
       { id: "selected", label: "Required views selected", state: selected },
@@ -121,6 +132,7 @@ export default function GeneratePage() {
       { id: "silhouettes", label: "Image silhouettes extracted", state: silhouettes, detail: silhouettesDetail },
       { id: "aligned", label: "Multi-view geometry calculated", state: aligned, detail: alignedDetail },
       { id: "hull", label: "3D structure carved", state: hullCarved, detail: hullCarvedDetail },
+      { id: "components", label: "Structural components detected", state: componentsDetected, detail: componentsDetectedDetail },
     ];
   }, [canBuild, providedRequiredCount, status, result]);
 
@@ -216,14 +228,12 @@ export default function GeneratePage() {
                 </div>
               )}
 
-              {result &&
-                (result.stage === "alignment-failed" ||
-                  result.stage === "hull-carve-failed" ||
-                  result.stage === "hull-carved") && (
+              {result && result.stage !== "views-rejected" && result.stage !== "silhouette-extraction-failed" && (
                 <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3">
                   {result.viewsProvided.map((slot) => {
                     const silhouette = result.views[slot]?.silhouette;
                     if (!silhouette) return null;
+                    const componentCount = result.views[slot]?.componentCandidates?.length ?? 0;
                     return (
                       <div key={slot} className="border border-[var(--border)] p-2">
                         {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -239,6 +249,11 @@ export default function GeneratePage() {
                           coverage {(silhouette.foregroundCoverage * 100).toFixed(1)}% · aspect{" "}
                           {silhouette.aspectRatio.toFixed(2)}
                         </p>
+                        {componentCount > 0 && (
+                          <p className="text-[9.5px] text-[var(--secondary)]">
+                            {componentCount} structural candidate{componentCount === 1 ? "" : "s"}
+                          </p>
+                        )}
                       </div>
                     );
                   })}
@@ -252,7 +267,7 @@ export default function GeneratePage() {
                 </div>
               )}
 
-              {(result?.stage === "hull-carve-failed" || result?.stage === "hull-carved") && result.alignment && (
+              {result?.alignment && (
                 <div className="mt-4">
                   <div className="border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
                     <p className="text-[12.5px] leading-relaxed text-[var(--foreground)]">
@@ -282,14 +297,13 @@ export default function GeneratePage() {
                 </div>
               )}
 
-              {result?.stage === "hull-carved" && result.hull && (
+              {result?.hull && (
                 <div className="mt-4 border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
                   <p className="text-[12.5px] leading-relaxed text-[var(--foreground)]">
                     Visual hull carved from {result.hull.viewAxes.join(" + ")} views: {result.hull.triangleCount}{" "}
                     triangles, {(result.hull.occupiedFraction * 100).toFixed(1)}% of the {result.hull.resolution}³
                     voxel grid occupied.
                   </p>
-                  <p className="mt-2 text-[11.5px] leading-relaxed text-[var(--secondary)]">{result.message}</p>
                   {result.hull.limitations.length > 0 && (
                     <ul className="mt-2 list-disc pl-4 text-[11px] leading-relaxed text-[var(--secondary)]">
                       {result.hull.limitations.map((note, i) => (
@@ -297,6 +311,19 @@ export default function GeneratePage() {
                       ))}
                     </ul>
                   )}
+                </div>
+              )}
+
+              {result?.stage === "component-detection-failed" && (
+                <div className="mt-4 border border-red-200 bg-red-50 px-4 py-3.5">
+                  <p className="text-[12.5px] font-medium text-red-700">Structural component detection failed</p>
+                  <p className="mt-1 text-[12px] leading-relaxed text-red-600">{result.message}</p>
+                </div>
+              )}
+
+              {result?.stage === "components-detected" && (
+                <div className="mt-4 border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
+                  <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--secondary)]">{result.message}</p>
                 </div>
               )}
             </div>

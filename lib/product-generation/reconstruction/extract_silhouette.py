@@ -19,11 +19,13 @@ Pure Python stdlib, no PIL/numpy, matching the vendored scripts' constraint.
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import sys
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _shared import pack_bits  # noqa: E402
 
 _VENDOR_STAGE1 = Path(__file__).resolve().parent.parent / "img2threejs-vendor" / "forge" / "stage1_intake"
 sys.path.insert(0, str(_VENDOR_STAGE1))
@@ -73,14 +75,6 @@ def resample_mask_grid(width: int, height: int, mask: list[bool], grid: int) -> 
             source_x = min(width - 1, int((gx + 0.5) * width / grid))
             out.append(mask[source_y * width + source_x])
     return out
-
-
-def pack_bits(bits: list[bool]) -> str:
-    byte_values = bytearray((len(bits) + 7) // 8)
-    for i, bit in enumerate(bits):
-        if bit:
-            byte_values[i // 8] |= 1 << (i % 8)
-    return base64.b64encode(bytes(byte_values)).decode("ascii")
 
 
 def render_preview(path: Path, width: int, height: int, mask: list[bool]) -> None:

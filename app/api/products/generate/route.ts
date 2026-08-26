@@ -3,7 +3,15 @@ import { spawnSync } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
-import type { AlignmentResult, HullMeshSummary, MultiViewGenerationResult, ViewSilhouette, ViewSlot, ViewValidation } from "@/types/generation";
+import type {
+  AlignmentResult,
+  ComponentCandidate,
+  HullMeshSummary,
+  MultiViewGenerationResult,
+  ViewSilhouette,
+  ViewSlot,
+  ViewValidation,
+} from "@/types/generation";
 import { ALL_VIEW_SLOTS, REQUIRED_VIEW_SLOTS } from "@/types/generation";
 
 // Dev-only proof-of-concept route. No database, no auth, no queue: a "job"
@@ -16,19 +24,22 @@ import { ALL_VIEW_SLOTS, REQUIRED_VIEW_SLOTS } from "@/types/generation";
 // now legacy) to author an ObjectSculptSpec. Production reconstruction no
 // longer calls an LLM at all. This is Phase 1 (multi-view ingestion +
 // validation), Phase 2 (per-view silhouette extraction), Phase 3 (view
-// alignment + dimension estimation), and Phase 4 (visual-hull geometry
-// reconstruction) of its deterministic replacement: it accepts 4-6 named-
-// view images (front/back/left/right required, top/bottom optional), runs
-// each through the same vendored deterministic probe/admission scripts as
-// before (per-view, not once), extracts a real foreground-mask silhouette
-// for every admitted view (lib/product-generation/reconstruction/
-// extract_silhouette.py), combines those into estimated relative object
-// dimensions (lib/product-generation/reconstruction/align_views.py), then
-// carves a real visual-hull mesh from front/left/top
-// (lib/product-generation/reconstruction/build_hull_descriptor.py feeding
-// the vendored, unmodified forge/stage3_build/visual_hull.py). Mesh
+// alignment + dimension estimation), Phase 4 (visual-hull geometry
+// reconstruction), and Phase 5 (structural component candidate detection)
+// of its deterministic replacement: it accepts 4-6 named-view images
+// (front/back/left/right required, top/bottom optional), runs each through
+// the same vendored deterministic probe/admission scripts as before (per-
+// view, not once), extracts a real foreground-mask silhouette for every
+// admitted view (lib/product-generation/reconstruction/extract_silhouette.py),
+// combines those into estimated relative object dimensions
+// (lib/product-generation/reconstruction/align_views.py), carves a real
+// visual-hull mesh from front/left/top (lib/product-generation/
+// reconstruction/build_hull_descriptor.py feeding the vendored, unmodified
+// forge/stage3_build/visual_hull.py), and flags unlabeled structural
+// protrusions per view via morphological opening
+// (lib/product-generation/reconstruction/detect_components.py). Mesh
 // validation/smoothing and Three.js viewer integration haven't been built
-// yet, so a fully processed view set ends in an honest "hull-carved"
+// yet, so a fully processed view set ends in an honest "components-detected"
 // result (with a real mesh on disk) rather than a wired-up model.
 
 export const runtime = "nodejs";
@@ -116,6 +127,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
   const admittedHashDigits: string[] = [];
   const silhouetteFailures: string[] = [];
   const silhouetteRecordAbsPaths: Partial<Record<ViewSlot, string>> = {};
+  const componentDetectionFailures: string[] = [];
 
   for (const slot of ALL_VIEW_SLOTS) {
     const entry = provided[slot];
@@ -193,12 +205,39 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       }
     }
 
+    // Phase 5: flag unlabeled structural protrusions in this view's own
+    // silhouette. Only runs once Phase 2 actually produced a record for
+    // this view -- a bare "admitted" isn't enough if extraction itself
+    // failed above.
+    let componentCandidates: ComponentCandidate[] | undefined;
+    if (silhouette) {
+      const componentsPath = path.join(silhouetteDir, `${slot}.components.json`);
+      const componentsRun = runPython(RECON_ROOT, "detect_components.py", [
+        silhouetteRecordAbsPaths[slot]!,
+        "--out",
+        componentsPath,
+        "--json",
+      ]);
+      if (componentsRun.status === 0) {
+        try {
+          componentCandidates = JSON.parse(componentsRun.stdout).componentCandidates;
+        } catch {
+          componentDetectionFailures.push(`${slot}: component-detection record could not be parsed`);
+        }
+      } else {
+        componentDetectionFailures.push(
+          `${slot}: ${componentsRun.stderr || componentsRun.stdout || "detect_components.py failed"}`
+        );
+      }
+    }
+
     views[slot] = {
       slot,
       admitted,
       reasons: admissionJson?.reasons ?? (admitted ? [] : ["Could not evaluate this image (admission check failed to run)."]),
       probe: probeJson,
       silhouette,
+      componentCandidates,
     };
   }
 
@@ -342,12 +381,28 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
     });
   }
 
+  if (componentDetectionFailures.length > 0) {
+    return NextResponse.json({
+      generationId,
+      stage: "component-detection-failed",
+      message: `Structural component detection failed for ${componentDetectionFailures.length} view(s): ${componentDetectionFailures.join("; ")}`,
+      viewsProvided,
+      viewsRequired: REQUIRED_VIEW_SLOTS,
+      views,
+      alignment,
+      hull,
+    });
+  }
+
+  const totalComponents = Object.values(views).reduce((sum, v) => sum + (v?.componentCandidates?.length ?? 0), 0);
+
   return NextResponse.json({
     generationId,
-    stage: "hull-carved",
+    stage: "components-detected",
     message:
       `A visual-hull mesh was carved from ${hull.viewAxes.join("+")} views: ${hull.triangleCount} triangles, ` +
       `${(hull.occupiedFraction * 100).toFixed(1)}% of the ${hull.resolution}³ voxel grid occupied. ` +
+      `${totalComponents} unlabeled structural component candidate(s) detected across all views. ` +
       "Mesh validation/smoothing and Three.js viewer integration have not been built yet, so this mesh isn't " +
       "loadable in the customizer's viewer yet." +
       (alignment.warnings.length > 0 ? ` Alignment warnings: ${alignment.warnings.join(" ")}` : ""),
