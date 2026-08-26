@@ -1,34 +1,34 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
-import type { GenerationResult } from "@/types/generation";
-import { checkGeneratedSourceIsSafe, transpileGeneratedSource } from "@/lib/product-generation/validateGeneratedSource";
+import type { MultiViewGenerationResult, ViewSlot, ViewValidation } from "@/types/generation";
+import { ALL_VIEW_SLOTS, REQUIRED_VIEW_SLOTS } from "@/types/generation";
 
 // Dev-only proof-of-concept route. No database, no auth, no queue: a "job"
-// is a directory under generated-products/<slug>/ on the local filesystem,
-// and this whole request (including the Python subprocess calls) runs
+// is a directory under generated-products/<generationId>/ on the local
+// filesystem, and this whole request (the Python subprocess calls) runs
 // synchronously inside one POST handler.
 //
-// LEGACY AI PIPELINE — DISABLED: this route used to hand an admitted image
-// off to an LLM (lib/product-generation/specAuthoring.ts, now legacy) to
-// author the judgment-heavy fields of an ObjectSculptSpec, then merge that
-// into a spec (lib/product-generation/mergeSpecFragment.ts, now legacy) and
-// run the deterministic codegen against it. Production reconstruction no
-// longer calls an LLM at all -- neither of those modules is imported here
-// anymore. Until the new deterministic multi-view reconstruction pipeline
-// replaces that step, an admitted image that isn't already a known artifact
-// has no path to a generated model, and this route says so honestly rather
-// than faking a result.
+// LEGACY AI PIPELINE — DISABLED: this route used to accept one arbitrary
+// image and hand it to an LLM (lib/product-generation/specAuthoring.ts,
+// now legacy) to author an ObjectSculptSpec. Production reconstruction no
+// longer calls an LLM at all. This is Phase 1 of its deterministic
+// replacement (multi-view ingestion + validation only): it accepts 4-6
+// named-view images (front/back/left/right required, top/bottom optional),
+// runs each through the same vendored deterministic probe/admission
+// scripts as before (per-view, not once), and stores them under a
+// content-derived generationId. It does not yet reconstruct geometry --
+// the silhouette-extraction/alignment/mesh-generation phases haven't been
+// built, so a fully validated view set still ends in an honest
+// "views-validated" result rather than a faked model.
 
 export const runtime = "nodejs";
 
 const PROJECT_ROOT = path.resolve(process.cwd());
 const VENDOR_ROOT = path.join(PROJECT_ROOT, "lib/product-generation/img2threejs-vendor");
 const GENERATED_ROOT = path.join(PROJECT_ROOT, "generated-products");
-const KNOWN_JOB_SLUG = "backpack-recon-test";
 
 function runPython(scriptRelPath: string, args: string[]) {
   const result = spawnSync("python3", [path.join(VENDOR_ROOT, scriptRelPath), ...args], {
@@ -37,112 +37,145 @@ function runPython(scriptRelPath: string, args: string[]) {
   return { stdout: result.stdout, stderr: result.stderr, status: result.status };
 }
 
-export async function POST(req: NextRequest): Promise<NextResponse<GenerationResult>> {
+function extFor(file: File): string {
+  const name = file.name.toLowerCase();
+  if (name.endsWith(".png")) return ".png";
+  if (name.endsWith(".webp")) return ".webp";
+  return ".jpg";
+}
+
+/** check_reference_admission.py's pHash is a full 64-bit int emitted as a
+ * JSON number -- JSON.parse would silently round it to the nearest float64,
+ * which is precise enough to display but not to feed back as a duplicate-
+ * detection key. Pulled out of the raw stdout as a decimal string instead,
+ * so it survives the round trip through Python's arbitrary-precision int()
+ * on the next view's --against argument uncorrupted. */
+function extractPHashDigits(rawStdout: string): string | null {
+  const match = rawStdout.match(/"pHash":\s*(-?\d+)/);
+  return match ? match[1] : null;
+}
+
+export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGenerationResult>> {
   const formData = await req.formData();
-  const file = formData.get("image");
-  if (!(file instanceof File)) {
-    return NextResponse.json(
-      { slug: "", stage: "rejected", message: "No image file in request." },
-      { status: 400 }
-    );
-  }
 
-  const bytes = Buffer.from(await file.arrayBuffer());
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
-  const slug = `upload-${sha256.slice(0, 12)}`;
-  const jobDir = path.join(GENERATED_ROOT, slug);
-  await mkdir(jobDir, { recursive: true });
-
-  const ext = file.name.toLowerCase().endsWith(".png") ? ".png" : ".jpg";
-  const sourcePath = path.join(jobDir, `source${ext}`);
-  await writeFile(sourcePath, bytes);
-
-  const probe = runPython("forge/stage1_intake/probe_image.py", [sourcePath]);
-  let probeJson: unknown = null;
-  try {
-    probeJson = JSON.parse(probe.stdout);
-  } catch {
-    // probe failed to produce parseable JSON -- surfaced via probe.stderr below
-  }
-
-  const admission = runPython("forge/stage1_intake/check_reference_admission.py", [
-    sourcePath,
-    "--viewpoint",
-    "front",
-    "--json",
-  ]);
-  let admissionJson: { admitted?: boolean } | null = null;
-  try {
-    admissionJson = JSON.parse(admission.stdout);
-  } catch {
-    // same as above
-  }
-
-  // Check whether this exact image was already fully processed before
-  // (content-hash match) -- true today for the bundled test image at
-  // generated-products/backpack-recon-test/, and for any re-upload of an
-  // image this route has already generated a real model for.
-  const knownManifestPath = path.join(GENERATED_ROOT, KNOWN_JOB_SLUG, "manifest.json");
-  if (existsSync(knownManifestPath)) {
-    const manifest = JSON.parse(await readFile(knownManifestPath, "utf-8"));
-    if (manifest.sourceImageSha256 === sha256) {
-      return NextResponse.json({
-        slug: KNOWN_JOB_SLUG,
-        stage: "matched-existing-artifact",
-        message: "This exact image was already reconstructed. Serving the existing artifact.",
-        probe: probeJson,
-        admission: admissionJson,
-        artifact: {
-          modelPath: `generated-products/${KNOWN_JOB_SLUG}/model.ts`,
-          specPath: `generated-products/${KNOWN_JOB_SLUG}/object-sculpt-spec.json`,
-          manifestPath: `generated-products/${KNOWN_JOB_SLUG}/manifest.json`,
-        },
-      });
-    }
-  }
-  // A prior request already generated a real model.ts for this exact image
-  // (from before the LLM pipeline was disabled, or from a future deterministic
-  // run) -- re-serve it (re-transpiled fresh, in case the transpile step
-  // itself has changed since) rather than regenerating.
-  const ownManifestPath = path.join(jobDir, "manifest.json");
-  const ownModelPath = path.join(jobDir, "model.ts");
-  if (existsSync(ownManifestPath) && existsSync(ownModelPath)) {
-    const existingSource = await readFile(ownModelPath, "utf-8");
-    const existingFactoryMatch = existingSource.match(/export function (create\w+Model)\(/);
-    if (existingFactoryMatch && checkGeneratedSourceIsSafe(existingSource).ok) {
-      return NextResponse.json({
-        slug,
-        stage: "generated",
-        message: "This exact image was already reconstructed. Re-serving the existing generated model.",
-        probe: probeJson,
-        admission: admissionJson,
-        generatedModel: {
-          compiledJs: transpileGeneratedSource(existingSource),
-          factoryExportName: existingFactoryMatch[1],
-          modelPath: `generated-products/${slug}/model.ts`,
-          specPath: `generated-products/${slug}/object-sculpt-spec.json`,
-        },
-      });
+  const provided: Partial<Record<ViewSlot, { file: File; bytes: Buffer }>> = {};
+  for (const slot of ALL_VIEW_SLOTS) {
+    const entry = formData.get(slot);
+    if (entry instanceof File && entry.size > 0) {
+      provided[slot] = { file: entry, bytes: Buffer.from(await entry.arrayBuffer()) };
     }
   }
 
-  if (admissionJson?.admitted !== true) {
+  const viewsProvided = ALL_VIEW_SLOTS.filter((slot) => provided[slot]);
+  const missingRequired = REQUIRED_VIEW_SLOTS.filter((slot) => !provided[slot]);
+
+  if (missingRequired.length > 0) {
     return NextResponse.json({
-      slug,
-      stage: "rejected",
-      message: "Reference-admission gate rejected this image -- see `admission` for the reason.",
+      generationId: "",
+      stage: "awaiting-views",
+      message: `Missing required view(s): ${missingRequired.join(", ")}. Front, back, left, and right are all required.`,
+      viewsProvided,
+      viewsRequired: REQUIRED_VIEW_SLOTS,
+      views: {},
+    });
+  }
+
+  // generationId is derived from every provided view's bytes, in a fixed
+  // slot order, so re-uploading the exact same set of views is idempotent.
+  const hash = createHash("sha256");
+  for (const slot of ALL_VIEW_SLOTS) {
+    const entry = provided[slot];
+    if (entry) hash.update(slot).update(entry.bytes);
+  }
+  const generationId = `gen-${hash.digest("hex").slice(0, 16)}`;
+
+  const jobDir = path.join(GENERATED_ROOT, generationId);
+  const inputDir = path.join(jobDir, "input");
+  await mkdir(inputDir, { recursive: true });
+
+  const views: Partial<Record<ViewSlot, ViewValidation>> = {};
+  const admittedHashDigits: string[] = [];
+
+  for (const slot of ALL_VIEW_SLOTS) {
+    const entry = provided[slot];
+    if (!entry) continue;
+
+    const viewPath = path.join(inputDir, `${slot}${extFor(entry.file)}`);
+    await writeFile(viewPath, entry.bytes);
+
+    const probe = runPython("forge/stage1_intake/probe_image.py", [viewPath]);
+    let probeJson: unknown = null;
+    try {
+      probeJson = JSON.parse(probe.stdout);
+    } catch {
+      // surfaced as a rejection below via admission failing to decode
+    }
+
+    const admission = runPython("forge/stage1_intake/check_reference_admission.py", [
+      viewPath,
+      "--viewpoint",
+      slot,
+      "--against",
+      admittedHashDigits.join(","),
+      "--json",
+    ]);
+    let admissionJson: { admitted?: boolean; reasons?: string[] } | null = null;
+    try {
+      admissionJson = JSON.parse(admission.stdout);
+    } catch {
+      // admissionJson stays null -> treated as not admitted below
+    }
+
+    const admitted = admissionJson?.admitted === true;
+    if (admitted) {
+      const digits = extractPHashDigits(admission.stdout);
+      if (digits) admittedHashDigits.push(digits);
+    }
+
+    views[slot] = {
+      slot,
+      admitted,
+      reasons: admissionJson?.reasons ?? (admitted ? [] : ["Could not evaluate this image (admission check failed to run)."]),
       probe: probeJson,
-      admission: admissionJson,
+    };
+  }
+
+  await writeFile(
+    path.join(jobDir, "manifest.json"),
+    JSON.stringify(
+      {
+        generationId,
+        createdAt: new Date().toISOString(),
+        viewsProvided,
+        viewsRequired: REQUIRED_VIEW_SLOTS,
+        views,
+      },
+      null,
+      2
+    )
+  );
+
+  const requiredRejected = REQUIRED_VIEW_SLOTS.filter((slot) => views[slot] && !views[slot]!.admitted);
+  if (requiredRejected.length > 0) {
+    return NextResponse.json({
+      generationId,
+      stage: "views-rejected",
+      message: `${requiredRejected.length} required view(s) were rejected -- see each view for its specific reason.`,
+      viewsProvided,
+      viewsRequired: REQUIRED_VIEW_SLOTS,
+      views,
     });
   }
 
   return NextResponse.json({
-    slug,
-    stage: "deterministic-pipeline-pending",
+    generationId,
+    stage: "views-validated",
     message:
-      "Image probed and admitted. The deterministic multi-view reconstruction pipeline that replaces the old " +
-      "LLM-based spec authoring has not been built yet, so no 3D model can be generated from this image.",
-    probe: probeJson,
-    admission: admissionJson,
+      "All required views were probed and admitted. The deterministic multi-view reconstruction pipeline " +
+      "(silhouette extraction, view alignment, mesh generation) has not been built yet, so no 3D model can be " +
+      "produced from these views yet.",
+    viewsProvided,
+    viewsRequired: REQUIRED_VIEW_SLOTS,
+    views,
   });
 }

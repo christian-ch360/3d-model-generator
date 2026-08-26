@@ -1,62 +1,69 @@
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
-import Link from "next/link";
+import { useMemo, useState } from "react";
 import { SiteHeader } from "@/components/site/SiteHeader";
-import { ImageDropzone } from "@/components/product-generation/ImageDropzone";
-import { GeneratedArtifactPreview } from "@/components/product-generation/GeneratedArtifactPreview";
-import { DynamicModelViewer } from "@/components/product-generation/DynamicModelViewer";
+import { ViewSlotUpload } from "@/components/product-generation/ViewSlotUpload";
 import { GenerationStages, type Stage, type StageState } from "@/components/product-generation/GenerationStages";
-import type { GenerationResult } from "@/types/generation";
+import { ALL_VIEW_SLOTS, REQUIRED_VIEW_SLOTS } from "@/types/generation";
+import type { MultiViewGenerationResult, ViewSlot } from "@/types/generation";
 
-type ViewerStatus = "idle" | "loading" | "loaded" | "error";
+const VIEW_LABELS: Record<ViewSlot, string> = {
+  front: "Front",
+  back: "Back",
+  left: "Left",
+  right: "Right",
+  top: "Top",
+  bottom: "Bottom",
+};
 
 const HOW_IT_WORKS = [
-  { n: "01", title: "Analyze", body: "We inspect the reference image and identify the product structure." },
-  { n: "02", title: "Sculpt", body: "The system converts the analysis into structured 3D geometry." },
-  { n: "03", title: "Build", body: "A deterministic TypeScript model is generated." },
+  { n: "01", title: "Capture", body: "Photograph the product from four required angles, plus top/bottom for accuracy." },
+  { n: "02", title: "Reconstruct", body: "Deterministic computer vision extracts silhouettes and aligns the views." },
+  { n: "03", title: "Build", body: "A procedural mesh is generated from the reconstructed geometry." },
   { n: "04", title: "Customize", body: "The resulting model can be customized inside TOTE&CARRY." },
 ] as const;
 
-const CODEGEN_SUCCESSOR_STAGES = new Set(["generated", "validation-failed", "matched-existing-artifact"]);
-const VALIDATED_STAGES = new Set(["generated", "matched-existing-artifact"]);
-
-function admissionRejectionReason(admission: unknown): string {
-  const reasons = (admission as { reasons?: unknown[] } | null)?.reasons;
-  if (Array.isArray(reasons) && reasons.length > 0) return reasons.map(String).join("; ");
-  return "The reference-admission gate rejected this image.";
-}
+type Status = "idle" | "working" | "done" | "error";
 
 export default function GeneratePage() {
-  const [file, setFile] = useState<File | null>(null);
-  const [validationError, setValidationError] = useState<string | null>(null);
-  const [status, setStatus] = useState<"idle" | "working" | "done" | "error">("idle");
-  const [result, setResult] = useState<GenerationResult | null>(null);
+  const [files, setFiles] = useState<Partial<Record<ViewSlot, File>>>({});
+  const [slotErrors, setSlotErrors] = useState<Partial<Record<ViewSlot, string | null>>>({});
+  const [status, setStatus] = useState<Status>("idle");
+  const [result, setResult] = useState<MultiViewGenerationResult | null>(null);
   const [fetchError, setFetchError] = useState<string | null>(null);
-  const [viewerStatus, setViewerStatus] = useState<ViewerStatus>("idle");
-  const [viewerError, setViewerError] = useState<string | null>(null);
 
-  const handleViewerStatus = useCallback((next: "loading" | "loaded" | "error", message?: string) => {
-    setViewerStatus(next);
-    setViewerError(message ?? null);
-  }, []);
+  const providedRequiredCount = REQUIRED_VIEW_SLOTS.filter((slot) => files[slot]).length;
+  const canBuild = providedRequiredCount === REQUIRED_VIEW_SLOTS.length;
 
-  async function handleGenerate() {
-    if (!file) return;
+  function setFileForSlot(slot: ViewSlot, file: File | null) {
+    setFiles((prev) => {
+      const next = { ...prev };
+      if (file) next[slot] = file;
+      else delete next[slot];
+      return next;
+    });
+    setResult(null);
+    setStatus("idle");
+    setFetchError(null);
+  }
+
+  async function handleBuild() {
+    if (!canBuild) return;
     setStatus("working");
     setFetchError(null);
     setResult(null);
-    setViewerStatus("idle");
-    setViewerError(null);
     try {
       const formData = new FormData();
-      formData.set("image", file);
+      for (const slot of ALL_VIEW_SLOTS) {
+        const file = files[slot];
+        if (file) formData.set(slot, file);
+      }
       const res = await fetch("/api/products/generate", { method: "POST", body: formData });
       if (!res.ok) {
         const body = await res.json().catch(() => null);
         throw new Error(body?.message || `Request failed with status ${res.status}.`);
       }
-      const json = (await res.json()) as GenerationResult;
+      const json = (await res.json()) as MultiViewGenerationResult;
       setResult(json);
       setStatus("done");
     } catch (err) {
@@ -66,58 +73,27 @@ export default function GeneratePage() {
   }
 
   const stages: Stage[] = useMemo(() => {
-    let analyzed: StageState = "pending";
-    if (status === "working") analyzed = "active";
-    else if (result) analyzed = "done";
-    else if (fetchError) analyzed = "failed";
+    let selected: StageState = "pending";
+    if (canBuild) selected = "done";
+    else if (providedRequiredCount > 0) selected = "active";
 
-    const admissionAdmitted = (result?.admission as { admitted?: boolean } | undefined)?.admitted;
-    let admission: StageState = "pending";
-    let admissionDetail: string | undefined;
-    if (result?.stage === "rejected") {
-      admission = "failed";
-      admissionDetail = admissionRejectionReason(result.admission);
-    } else if (admissionAdmitted === true) {
-      admission = "done";
-    }
-
-    let tsGenerated: StageState = "pending";
-    if (result?.stage === "generation-failed") tsGenerated = "failed";
-    else if (result && CODEGEN_SUCCESSOR_STAGES.has(result.stage)) tsGenerated = "done";
-
-    let modelValidated: StageState = "pending";
-    let modelValidatedDetail: string | undefined;
-    if (result?.stage === "validation-failed") {
-      modelValidated = "failed";
-      modelValidatedDetail = result.message;
-    } else if (result && VALIDATED_STAGES.has(result.stage)) {
-      modelValidated = "done";
-    }
-
-    let viewer: StageState = "pending";
-    let viewerDetail: string | undefined;
-    if (result && VALIDATED_STAGES.has(result.stage)) {
-      if (viewerStatus === "loading" || viewerStatus === "idle") viewer = "active";
-      else if (viewerStatus === "loaded") viewer = "done";
-      else if (viewerStatus === "error") {
-        viewer = "failed";
-        viewerDetail = viewerError ?? "The generated model failed to load in the viewer.";
-      }
+    let validated: StageState = "pending";
+    let validatedDetail: string | undefined;
+    if (status === "working") validated = "active";
+    else if (result?.stage === "views-validated") validated = "done";
+    else if (result?.stage === "views-rejected") {
+      validated = "failed";
+      const rejected = REQUIRED_VIEW_SLOTS.filter((slot) => result.views[slot] && !result.views[slot]!.admitted);
+      validatedDetail = `${rejected.map((slot) => VIEW_LABELS[slot]).join(", ")} rejected -- see details below.`;
     }
 
     return [
-      { id: "analyzed", label: "Image analyzed", state: analyzed },
-      { id: "admission", label: "Reference admission checked", state: admission, detail: admissionDetail },
-      { id: "typescript", label: "TypeScript model generated", state: tsGenerated },
-      { id: "model-validated", label: "Model validated", state: modelValidated, detail: modelValidatedDetail },
-      { id: "viewer", label: "Loading 3D viewer", state: viewer, detail: viewerDetail },
+      { id: "selected", label: "Required views selected", state: selected },
+      { id: "validated", label: "Required views validated", state: validated, detail: validatedDetail },
     ];
-  }, [status, result, fetchError, viewerStatus, viewerError]);
+  }, [canBuild, providedRequiredCount, status, result]);
 
   const showStages = status === "working" || result != null;
-  const isFailure =
-    result && (result.stage === "generation-failed" || result.stage === "validation-failed");
-  const canCustomize = result?.stage === "matched-existing-artifact" && viewerStatus === "loaded";
 
   return (
     <div className="min-h-dvh bg-[var(--background)] text-[var(--foreground)]">
@@ -129,42 +105,51 @@ export default function GeneratePage() {
             Create From Reference
           </h1>
           <p className="mx-auto mt-3 max-w-lg text-[14px] leading-relaxed text-[var(--secondary)]">
-            Turn a product image into a customizable 3D model.
+            Upload front, back, left, and right views of a product to build a customizable 3D model. Top and
+            bottom views improve accuracy but aren&apos;t required.
           </p>
         </section>
 
         <section className="mt-12 border border-[var(--border)] bg-[var(--panel-bg)] p-6 sm:p-8">
-          <ImageDropzone
-            onFileSelected={(f) => {
-              setFile(f);
-              setResult(null);
-              setStatus("idle");
-              setFetchError(null);
-            }}
-            onValidationError={setValidationError}
-          />
-
-          {validationError && <p className="mt-4 text-[12.5px] text-red-600">{validationError}</p>}
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+            {ALL_VIEW_SLOTS.map((slot) => (
+              <ViewSlotUpload
+                key={slot}
+                slot={slot}
+                label={VIEW_LABELS[slot]}
+                required={REQUIRED_VIEW_SLOTS.includes(slot)}
+                file={files[slot] ?? null}
+                error={slotErrors[slot] ?? null}
+                onFileSelected={(file) => setFileForSlot(slot, file)}
+                onValidationError={(message) => setSlotErrors((prev) => ({ ...prev, [slot]: message }))}
+              />
+            ))}
+          </div>
 
           <div className="mt-6 flex flex-col items-center gap-2">
             <button
               type="button"
-              disabled={!file || status === "working"}
-              onClick={handleGenerate}
+              disabled={!canBuild || status === "working"}
+              onClick={handleBuild}
               className="border border-[var(--foreground)] px-8 py-3 text-[11.5px] font-semibold uppercase tracking-[0.16em] text-[var(--foreground)] transition-colors hover:bg-[var(--foreground)] hover:text-[var(--panel-bg)] disabled:cursor-not-allowed disabled:border-[var(--border)] disabled:text-[var(--secondary)] disabled:hover:bg-transparent disabled:hover:text-[var(--secondary)]"
             >
-              {status === "working" ? "Generating…" : isFailure ? "Retry Generation" : "Generate 3D"}
+              {status === "working" ? "Validating…" : "Build 3D Model"}
             </button>
+            {!canBuild && (
+              <p className="text-[11px] text-[var(--secondary)]">
+                {REQUIRED_VIEW_SLOTS.length - providedRequiredCount} more required view(s) needed (front, back, left, right).
+              </p>
+            )}
             {status === "working" && (
               <p className="text-[11px] text-[var(--secondary)]">
-                Checking the reference image against the reconstruction pipeline.
+                Checking each uploaded view against the deterministic reference-admission gate.
               </p>
             )}
           </div>
 
           {fetchError && (
             <div className="mt-6 border border-red-200 bg-red-50 px-4 py-3">
-              <p className="text-[12.5px] font-medium text-red-700">Generation request failed</p>
+              <p className="text-[12.5px] font-medium text-red-700">Request failed</p>
               <p className="mt-1 text-[12px] text-red-600">{fetchError}</p>
             </div>
           )}
@@ -172,65 +157,33 @@ export default function GeneratePage() {
           {showStages && !fetchError && (
             <div className="mt-8 border-t border-[var(--border)] pt-6">
               <p className="text-[10.5px] font-semibold uppercase tracking-[0.16em] text-[var(--secondary)]">
-                Reference Uploaded
+                Ingestion
               </p>
               <div className="mt-4">
                 <GenerationStages stages={stages} />
               </div>
 
-              {result?.stage === "deterministic-pipeline-pending" && (
+              {result?.stage === "views-rejected" && (
+                <div className="mt-6 space-y-2">
+                  {REQUIRED_VIEW_SLOTS.filter((slot) => result.views[slot] && !result.views[slot]!.admitted).map((slot) => (
+                    <div key={slot} className="border border-red-200 bg-red-50 px-4 py-3">
+                      <p className="text-[12.5px] font-medium text-red-700">{VIEW_LABELS[slot]} view rejected</p>
+                      <ul className="mt-1 list-disc pl-4 text-[12px] leading-relaxed text-red-600">
+                        {result.views[slot]!.reasons.map((reason, i) => (
+                          <li key={i}>{reason}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {result?.stage === "views-validated" && (
                 <div className="mt-6 border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
                   <p className="text-[12.5px] leading-relaxed text-[var(--foreground)]">
-                    Reference image probed and admitted. The deterministic reconstruction pipeline is not yet built.
+                    All required views were probed and admitted ({result.viewsProvided.map((s) => VIEW_LABELS[s]).join(", ")}).
                   </p>
                   <p className="mt-2 text-[11.5px] leading-relaxed text-[var(--secondary)]">{result.message}</p>
-                </div>
-              )}
-
-              {isFailure && (
-                <div className="mt-6 border border-red-200 bg-red-50 px-4 py-3.5">
-                  <p className="text-[12.5px] font-medium text-red-700">Generation did not complete</p>
-                  <p className="mt-1 text-[12px] leading-relaxed text-red-600">{result?.message}</p>
-                </div>
-              )}
-
-              {result?.stage === "matched-existing-artifact" && result.artifact && (
-                <div className="mt-6">
-                  <p className="text-[11px] text-[var(--secondary)]">
-                    model: <span className="font-mono">{result.artifact.modelPath}</span>
-                  </p>
-                  <div className="mt-4">
-                    <GeneratedArtifactPreview slug={result.slug} onStatusChange={handleViewerStatus} />
-                  </div>
-
-                  {canCustomize && (
-                    <div className="mt-6 flex justify-center">
-                      <Link
-                        href={`/?product=${result.slug}`}
-                        className="border border-[var(--foreground)] bg-[var(--foreground)] px-8 py-3 text-[11.5px] font-semibold uppercase tracking-[0.16em] text-[var(--panel-bg)] transition-opacity hover:opacity-85"
-                      >
-                        Customize This Design
-                      </Link>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {result?.stage === "generated" && result.generatedModel && (
-                <div className="mt-6">
-                  <p className="text-[11px] text-[var(--secondary)]">
-                    model: <span className="font-mono">{result.generatedModel.modelPath}</span>
-                  </p>
-                  <p className="mt-1 text-[11px] text-[var(--secondary)]">
-                    A new spec and model were generated from your upload — this is not the bundled demo artifact.
-                  </p>
-                  <div className="mt-4">
-                    <DynamicModelViewer
-                      compiledJs={result.generatedModel.compiledJs}
-                      factoryExportName={result.generatedModel.factoryExportName}
-                      onStatusChange={handleViewerStatus}
-                    />
-                  </div>
                 </div>
               )}
             </div>
