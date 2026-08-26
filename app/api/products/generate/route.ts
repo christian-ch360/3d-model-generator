@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
-import type { MultiViewGenerationResult, ViewSilhouette, ViewSlot, ViewValidation } from "@/types/generation";
+import type { AlignmentResult, MultiViewGenerationResult, ViewSilhouette, ViewSlot, ViewValidation } from "@/types/generation";
 import { ALL_VIEW_SLOTS, REQUIRED_VIEW_SLOTS } from "@/types/generation";
 
 // Dev-only proof-of-concept route. No database, no auth, no queue: a "job"
@@ -15,15 +15,18 @@ import { ALL_VIEW_SLOTS, REQUIRED_VIEW_SLOTS } from "@/types/generation";
 // image and hand it to an LLM (lib/product-generation/specAuthoring.ts,
 // now legacy) to author an ObjectSculptSpec. Production reconstruction no
 // longer calls an LLM at all. This is Phase 1 (multi-view ingestion +
-// validation) and Phase 2 (per-view silhouette extraction) of its
-// deterministic replacement: it accepts 4-6 named-view images (front/back/
-// left/right required, top/bottom optional), runs each through the same
-// vendored deterministic probe/admission scripts as before (per-view, not
-// once), then extracts a real foreground-mask silhouette for every
-// admitted view (lib/product-generation/reconstruction/extract_silhouette.py).
-// It does not yet reconstruct geometry -- the view-alignment/mesh-
-// generation phases haven't been built, so a fully processed view set still
-// ends in an honest "silhouettes-extracted" result rather than a faked model.
+// validation), Phase 2 (per-view silhouette extraction), and Phase 3 (view
+// alignment + dimension estimation) of its deterministic replacement: it
+// accepts 4-6 named-view images (front/back/left/right required, top/bottom
+// optional), runs each through the same vendored deterministic probe/
+// admission scripts as before (per-view, not once), extracts a real
+// foreground-mask silhouette for every admitted view
+// (lib/product-generation/reconstruction/extract_silhouette.py), then
+// combines those silhouettes into estimated relative object dimensions
+// (lib/product-generation/reconstruction/align_views.py). It does not yet
+// reconstruct actual geometry -- visual-hull carving and mesh generation
+// haven't been built, so a fully processed view set still ends in an
+// honest "views-aligned" result rather than a faked model.
 
 export const runtime = "nodejs";
 
@@ -99,6 +102,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
   const views: Partial<Record<ViewSlot, ViewValidation>> = {};
   const admittedHashDigits: string[] = [];
   const silhouetteFailures: string[] = [];
+  const silhouetteRecordAbsPaths: Partial<Record<ViewSlot, string>> = {};
 
   for (const slot of ALL_VIEW_SLOTS) {
     const entry = provided[slot];
@@ -167,6 +171,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
             previewPath: path.relative(GENERATED_ROOT, previewPath),
             recordPath: path.relative(GENERATED_ROOT, recordPath),
           };
+          silhouetteRecordAbsPaths[slot] = recordPath;
         } catch {
           silhouetteFailures.push(`${slot}: silhouette record could not be parsed`);
         }
@@ -222,15 +227,57 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
     });
   }
 
+  // Phase 3: combine the required views' silhouettes (plus top/bottom, if
+  // provided and admitted) into estimated relative dimensions. Every
+  // required view is guaranteed to have a silhouette record path here --
+  // requiredRejected and silhouetteFailures both returned early otherwise.
+  const alignArgs = [
+    "--front",
+    silhouetteRecordAbsPaths.front!,
+    "--back",
+    silhouetteRecordAbsPaths.back!,
+    "--left",
+    silhouetteRecordAbsPaths.left!,
+    "--right",
+    silhouetteRecordAbsPaths.right!,
+  ];
+  if (silhouetteRecordAbsPaths.top) alignArgs.push("--top", silhouetteRecordAbsPaths.top);
+  if (silhouetteRecordAbsPaths.bottom) alignArgs.push("--bottom", silhouetteRecordAbsPaths.bottom);
+  const alignmentPath = path.join(jobDir, "alignment.json");
+  alignArgs.push("--out", alignmentPath, "--json");
+
+  const alignRun = runPython(RECON_ROOT, "align_views.py", alignArgs);
+  let alignment: AlignmentResult | undefined;
+  if (alignRun.status === 0) {
+    try {
+      alignment = JSON.parse(alignRun.stdout);
+    } catch {
+      // alignment stays undefined -> handled as a failure below
+    }
+  }
+
+  if (!alignment) {
+    return NextResponse.json({
+      generationId,
+      stage: "alignment-failed",
+      message: `View alignment failed: ${alignRun.stderr || alignRun.stdout || "align_views.py produced no output"}`,
+      viewsProvided,
+      viewsRequired: REQUIRED_VIEW_SLOTS,
+      views,
+    });
+  }
+
   return NextResponse.json({
     generationId,
-    stage: "silhouettes-extracted",
+    stage: "views-aligned",
     message:
-      "All required views were probed, admitted, and had their silhouettes extracted. The deterministic " +
-      "multi-view reconstruction pipeline (view alignment, mesh generation) beyond this has not been built yet, " +
-      "so no 3D model can be produced from these views yet.",
+      "All required views were probed, admitted, had their silhouettes extracted, and were aligned into " +
+      "estimated relative dimensions. Geometry reconstruction (visual-hull carving, mesh generation) has not " +
+      "been built yet, so no 3D model can be produced from these views yet." +
+      (alignment.warnings.length > 0 ? ` Warnings: ${alignment.warnings.join(" ")}` : ""),
     viewsProvided,
     viewsRequired: REQUIRED_VIEW_SLOTS,
     views,
+    alignment,
   });
 }

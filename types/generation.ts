@@ -47,11 +47,45 @@ export interface ViewValidation {
   silhouette?: ViewSilhouette;
 }
 
+/** Phase 3 output (lib/product-generation/reconstruction/align_views.py):
+ * per-view scale correction (to account for photos shot at different
+ * distances/zoom) plus the resulting estimated relative object dimensions.
+ * See that script's docstring for the exact assumptions this rests on --
+ * only *relative* width:height:depth comes out of this, never an absolute
+ * physical size. */
+export interface ViewAlignment {
+  scale: number;
+  correctedWidth: number;
+  correctedHeight?: number; // present for front/back/left/right
+  centerOffset?: { x: number; y: number }; // present for front/back/left/right
+  widthDepthRatio?: number; // present for top/bottom only
+}
+
+export interface AlignmentResult {
+  referenceHeightNormalized: number;
+  perView: Partial<Record<ViewSlot, ViewAlignment>>;
+  dimensions: {
+    widthRaw: number;
+    heightRaw: number;
+    depthRaw: number;
+    width: number;
+    height: number;
+    depth: number;
+    units: "relative";
+  };
+  /** Relative disagreement between views that were assumed to agree (e.g.
+   * front vs back height) -- large values mean the assumption in
+   * align_views.py's docstring didn't hold for these particular photos. */
+  consistency: Record<string, number>;
+  warnings: string[];
+}
+
 export type MultiViewGenerationStage =
   | "awaiting-views" // fewer than the required views have been provided
   | "views-rejected" // all required views provided, but one or more failed the admission gate
   | "silhouette-extraction-failed" // an admitted view's silhouette extraction crashed unexpectedly
-  | "silhouettes-extracted"; // every required (and any provided optional) view passed admission AND had its silhouette extracted -- reconstruction phases beyond this aren't built yet
+  | "alignment-failed" // view alignment / dimension estimation crashed unexpectedly
+  | "views-aligned"; // every required (and any provided optional) view passed admission, had its silhouette extracted, AND was aligned into estimated relative dimensions -- geometry reconstruction (visual-hull carving, mesh generation) isn't built yet
 
 export interface MultiViewGenerationResult {
   /** Stable id derived from the content of every provided view, in a fixed
@@ -63,4 +97,6 @@ export interface MultiViewGenerationResult {
   viewsProvided: ViewSlot[];
   viewsRequired: ViewSlot[];
   views: Partial<Record<ViewSlot, ViewValidation>>;
+  /** Present once Phase 3 has run successfully. */
+  alignment?: AlignmentResult;
 }

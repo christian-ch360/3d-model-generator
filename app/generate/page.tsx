@@ -77,9 +77,11 @@ export default function GeneratePage() {
     if (canBuild) selected = "done";
     else if (providedRequiredCount > 0) selected = "active";
 
+    const reachedValidation =
+      result?.stage === "silhouette-extraction-failed" || result?.stage === "alignment-failed" || result?.stage === "views-aligned";
+
     let validated: StageState = "pending";
     let validatedDetail: string | undefined;
-    const reachedValidation = result?.stage === "silhouettes-extracted" || result?.stage === "silhouette-extraction-failed";
     if (status === "working") validated = "active";
     else if (reachedValidation) validated = "done";
     else if (result?.stage === "views-rejected") {
@@ -90,16 +92,25 @@ export default function GeneratePage() {
 
     let silhouettes: StageState = "pending";
     let silhouettesDetail: string | undefined;
-    if (result?.stage === "silhouettes-extracted") silhouettes = "done";
+    if (result?.stage === "views-aligned" || result?.stage === "alignment-failed") silhouettes = "done";
     else if (result?.stage === "silhouette-extraction-failed") {
       silhouettes = "failed";
       silhouettesDetail = result.message;
     } else if (status === "working") silhouettes = "active";
 
+    let aligned: StageState = "pending";
+    let alignedDetail: string | undefined;
+    if (result?.stage === "views-aligned") aligned = "done";
+    else if (result?.stage === "alignment-failed") {
+      aligned = "failed";
+      alignedDetail = result.message;
+    } else if (status === "working") aligned = "active";
+
     return [
       { id: "selected", label: "Required views selected", state: selected },
       { id: "validated", label: "Required views validated", state: validated, detail: validatedDetail },
       { id: "silhouettes", label: "Image silhouettes extracted", state: silhouettes, detail: silhouettesDetail },
+      { id: "aligned", label: "Multi-view geometry calculated", state: aligned, detail: alignedDetail },
     ];
   }, [canBuild, providedRequiredCount, status, result]);
 
@@ -195,39 +206,60 @@ export default function GeneratePage() {
                 </div>
               )}
 
-              {result?.stage === "silhouettes-extracted" && (
-                <div className="mt-6">
+              {(result?.stage === "views-aligned" || result?.stage === "alignment-failed") && (
+                <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3">
+                  {result.viewsProvided.map((slot) => {
+                    const silhouette = result.views[slot]?.silhouette;
+                    if (!silhouette) return null;
+                    return (
+                      <div key={slot} className="border border-[var(--border)] p-2">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={`/api/products/generate/preview/${silhouette.previewPath}`}
+                          alt={`${VIEW_LABELS[slot]} silhouette`}
+                          className="aspect-square w-full bg-white object-contain"
+                        />
+                        <p className="mt-1.5 text-[10px] font-medium uppercase tracking-[0.1em] text-[var(--foreground)]">
+                          {VIEW_LABELS[slot]}
+                        </p>
+                        <p className="text-[9.5px] text-[var(--secondary)]">
+                          coverage {(silhouette.foregroundCoverage * 100).toFixed(1)}% · aspect{" "}
+                          {silhouette.aspectRatio.toFixed(2)}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {result?.stage === "alignment-failed" && (
+                <div className="mt-4 border border-red-200 bg-red-50 px-4 py-3.5">
+                  <p className="text-[12.5px] font-medium text-red-700">View alignment failed</p>
+                  <p className="mt-1 text-[12px] leading-relaxed text-red-600">{result.message}</p>
+                </div>
+              )}
+
+              {result?.stage === "views-aligned" && result.alignment && (
+                <div className="mt-4">
                   <div className="border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
                     <p className="text-[12.5px] leading-relaxed text-[var(--foreground)]">
-                      All required views were probed, admitted, and had their silhouettes extracted (
-                      {result.viewsProvided.map((s) => VIEW_LABELS[s]).join(", ")}).
+                      Estimated relative dimensions -- width {result.alignment.dimensions.width.toFixed(2)}, height{" "}
+                      {result.alignment.dimensions.height.toFixed(2)}, depth {result.alignment.dimensions.depth.toFixed(2)}{" "}
+                      (largest axis normalized to 1.0).
                     </p>
                     <p className="mt-2 text-[11.5px] leading-relaxed text-[var(--secondary)]">{result.message}</p>
                   </div>
 
-                  <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3">
-                    {result.viewsProvided.map((slot) => {
-                      const silhouette = result.views[slot]?.silhouette;
-                      if (!silhouette) return null;
-                      return (
-                        <div key={slot} className="border border-[var(--border)] p-2">
-                          {/* eslint-disable-next-line @next/next/no-img-element */}
-                          <img
-                            src={`/api/products/generate/preview/${silhouette.previewPath}`}
-                            alt={`${VIEW_LABELS[slot]} silhouette`}
-                            className="aspect-square w-full bg-white object-contain"
-                          />
-                          <p className="mt-1.5 text-[10px] font-medium uppercase tracking-[0.1em] text-[var(--foreground)]">
-                            {VIEW_LABELS[slot]}
-                          </p>
-                          <p className="text-[9.5px] text-[var(--secondary)]">
-                            coverage {(silhouette.foregroundCoverage * 100).toFixed(1)}% · aspect{" "}
-                            {silhouette.aspectRatio.toFixed(2)}
-                          </p>
-                        </div>
-                      );
-                    })}
-                  </div>
+                  {result.alignment.warnings.length > 0 && (
+                    <div className="mt-3 border border-amber-200 bg-amber-50 px-4 py-3">
+                      <p className="text-[12px] font-medium text-amber-800">Consistency warnings</p>
+                      <ul className="mt-1 list-disc pl-4 text-[11.5px] leading-relaxed text-amber-700">
+                        {result.alignment.warnings.map((warning, i) => (
+                          <li key={i}>{warning}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
