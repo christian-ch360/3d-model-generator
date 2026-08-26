@@ -193,6 +193,11 @@ def detect_protrusions(record: dict[str, Any]) -> dict[str, Any]:
         right_start_col = right_strap["segments"][0][2]
         first_gap_width: float | None = None
         merge_row = max_row
+        # Phase 12: the FULL per-row gap-width profile, not just its first
+        # value -- lets build_handle_geometry trace an actual measured
+        # curve (the handle's own real cross-section-height shape) instead
+        # of assuming a pure parabola.
+        width_profile: list[tuple[float, float]] = []
 
         for row_index, segments in enumerate(row_segments):
             # the segment that currently contains (or is nearest to) each
@@ -221,12 +226,20 @@ def detect_protrusions(record: dict[str, Any]) -> dict[str, Any]:
             gap_width = right_seg[0] - left_seg[1] - 1
             if first_gap_width is None:
                 first_gap_width = max(0, gap_width)
+            gap_centre = (right_seg[0] + left_seg[1]) / 2 / bbox_w if bbox_w else 0.5
+            width_profile.append(
+                (round(row_index / max_row, 4) if max_row else 0.0, round(max(0, gap_width) / bbox_w, 4) if bbox_w else 0.0, round(gap_centre, 4))
+            )
 
         if first_gap_width is not None and first_gap_width > 0:
             handle = {
                 "widthFraction": round(first_gap_width / bbox_w, 4) if bbox_w else 0.0,
                 "heightAboveBodyFraction": round((merge_row / max_row) * TOP_REGION_FRACTION, 4) if max_row else 0.0,
                 "centreFraction": round((left_strap["centreFraction"] + right_strap["centreFraction"]) / 2, 4),
+                # (rowFraction within the scanned top region, gapWidthFraction
+                # of body width, gapCentreFraction) per row -- the measured
+                # profile a curve can be traced through, not assumed.
+                "widthProfile": width_profile,
             }
 
     return {

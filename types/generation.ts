@@ -370,4 +370,36 @@ export interface MultiViewGenerationResult {
   smoothing?: MeshSmoothingSummary;
   /** Present once Phase 9's fidelity scoring has run successfully alongside smoothing. Never gates stage/success -- absence just means the score is unavailable, not that the mesh failed. */
   reconstructionFidelity?: ReconstructionFidelity;
+  /** Phase 12 (lib/product-generation/reconstruction/diagnose_reconstruction.py):
+   * per-view silhouette IoU, excess/missing-geometry fractions, and a
+   * regional (top/upper/middle/lower/left/right/centerline) error
+   * breakdown -- WHERE the reconstruction differs, not just whether it
+   * does. `cameraUncertain` views (left/right/top/bottom -- not true
+   * orthographic photos, see that module's docstring) are excluded from
+   * the ranked `topPriority` list so camera framing isn't mistaken for
+   * geometry error. Never gates stage/success. */
+  reconstructionDiagnostic?: {
+    perView: Record<
+      string,
+      {
+        silhouetteIoU: number;
+        excessGeometryFraction: number;
+        missingGeometryFraction: number;
+        regionalError: Record<string, number>;
+        cameraUncertain: boolean;
+        note: string;
+      }
+    >;
+    meanIoU: number;
+    handleRecovery: ReconstructionFidelity["handleRecovery"];
+    strapRecovery: ReconstructionFidelity["strapRecovery"];
+    frontStructureRecovery: ReconstructionFidelity["frontStructureRecovery"];
+    componentRecovery: ReconstructionFidelity["componentRecovery"];
+    compositeScore: number;
+    topPriority: string[];
+  };
+  /** Phase 12 (Task 11): path (relative to generated-products/) to the
+   * six-view reference/generated/difference comparison PNG, when
+   * build_comparison_artifact.py succeeded. */
+  comparisonArtifactPath?: string;
 }

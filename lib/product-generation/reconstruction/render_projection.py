@@ -96,19 +96,70 @@ def project_mesh_to_mask(
 def best_iou_against_photo(mesh_mask: BoolGrid, silhouette_record: dict[str, Any], mask_size: int, is_primary: bool) -> dict[str, Any]:
     photo_mask = crop_and_resample_bool_grid(silhouette_record, mask_size)
     if is_primary:
-        return {"iou": iou(mesh_mask, photo_mask), "transform": "identity"}
+        return {"iou": iou(mesh_mask, photo_mask), "transform": "identity", "alignedPhotoMask": photo_mask}
     candidates = {
         "identity": photo_mask,
         "flip-h": flip_h(photo_mask),
         "flip-v": flip_v(photo_mask),
         "flip-both": flip_h(flip_v(photo_mask)),
     }
-    best_name, best_score = "identity", -1.0
+    best_name, best_score, best_mask = "identity", -1.0, photo_mask
     for name, candidate in candidates.items():
         score = iou(mesh_mask, candidate)
         if score > best_score:
-            best_name, best_score = name, score
-    return {"iou": round(best_score, 4), "transform": best_name}
+            best_name, best_score, best_mask = name, score, candidate
+    return {"iou": round(best_score, 4), "transform": best_name, "alignedPhotoMask": best_mask}
+
+
+# Task 2: named row bands, shared by every view. "top" is the object's own
+# top edge regardless of which axis is being looked at -- for the front/
+# back/side views this reads as head-to-toe body regions (the Task 2
+# example); for top/bottom it reads as near-to-far-edge bands instead. Kept
+# as one generic scheme rather than inventing per-axis semantics, since the
+# same silhouette-diff machinery has to apply uniformly to any product, not
+# just this one.
+REGION_ROW_BANDS: tuple[tuple[str, float, float], ...] = (
+    ("top", 0.0, 0.15),
+    ("upper-body", 0.15, 0.40),
+    ("middle-body", 0.40, 0.65),
+    ("lower-body", 0.65, 1.0),
+)
+CENTERLINE_BAND = (0.45, 0.55)
+
+
+def diff_masks(mesh_mask: BoolGrid, photo_mask: BoolGrid) -> dict[str, BoolGrid]:
+    """overlap: both agree foreground. missing: the photo shows material
+    here but the mesh doesn't (under-reconstruction). excess: the mesh
+    shows material here but the photo doesn't (over-reconstruction) --
+    exactly Task 1's three-way breakdown, not a single IoU number."""
+    size = len(mesh_mask)
+    overlap = [[mesh_mask[y][x] and photo_mask[y][x] for x in range(size)] for y in range(size)]
+    missing = [[photo_mask[y][x] and not mesh_mask[y][x] for x in range(size)] for y in range(size)]
+    excess = [[mesh_mask[y][x] and not photo_mask[y][x] for x in range(size)] for y in range(size)]
+    return {"overlap": overlap, "missing": missing, "excess": excess}
+
+
+def _band_error(mesh_mask: BoolGrid, photo_mask: BoolGrid, row_lo: float, row_hi: float, col_lo: float = 0.0, col_hi: float = 1.0) -> float:
+    size = len(mesh_mask)
+    y0, y1 = int(row_lo * size), max(int(row_lo * size) + 1, int(row_hi * size))
+    x0, x1 = int(col_lo * size), max(int(col_lo * size) + 1, int(col_hi * size))
+    total = 0
+    mismatched = 0
+    for y in range(y0, min(size, y1)):
+        for x in range(x0, min(size, x1)):
+            total += 1
+            if mesh_mask[y][x] != photo_mask[y][x]:
+                mismatched += 1
+    return round(mismatched / total, 4) if total else 0.0
+
+
+def regional_error(mesh_mask: BoolGrid, photo_mask: BoolGrid) -> dict[str, float]:
+    """Task 2: WHERE the reconstruction differs, not just that it does."""
+    result = {name: _band_error(mesh_mask, photo_mask, lo, hi) for name, lo, hi in REGION_ROW_BANDS}
+    result["left-half"] = _band_error(mesh_mask, photo_mask, 0.0, 1.0, 0.0, 0.5)
+    result["right-half"] = _band_error(mesh_mask, photo_mask, 0.0, 1.0, 0.5, 1.0)
+    result["centerline"] = _band_error(mesh_mask, photo_mask, 0.0, 1.0, *CENTERLINE_BAND)
+    return result
 
 
 def render_and_compare(
@@ -116,9 +167,14 @@ def render_and_compare(
     bounds: dict[str, list[float]],
     silhouette_records: dict[str, dict[str, Any]],
     mask_size: int = 48,
+    include_masks: bool = False,
 ) -> dict[str, Any]:
     """`silhouette_records`: {slot: parsed front.json/back.json/... contents}.
-    Any missing slot is skipped, not padded with a fabricated score."""
+    Any missing slot is skipped, not padded with a fabricated score.
+    `include_masks=True` also returns the raw boolean grids (mesh mask,
+    aligned photo mask, and diff masks) per view, for the comparison
+    artifact and regional analysis -- kept optional since the CLI/API path
+    that only wants the IoU number shouldn't pay for it."""
     vertices, indices = mesh["vertices"], mesh["indices"]
     axis_cache: dict[str, BoolGrid] = {}
     per_view: dict[str, Any] = {}
@@ -128,8 +184,18 @@ def render_and_compare(
             continue
         if axis not in axis_cache:
             axis_cache[axis] = project_mesh_to_mask(vertices, indices, bounds, axis, mask_size)
-        result = best_iou_against_photo(axis_cache[axis], record, mask_size, _IS_PRIMARY[slot])
-        per_view[slot] = {"axis": axis, "iou": result["iou"], "matchedTransform": result["transform"]}
+        mesh_mask = axis_cache[axis]
+        result = best_iou_against_photo(mesh_mask, record, mask_size, _IS_PRIMARY[slot])
+        photo_mask = result["alignedPhotoMask"]
+        entry: dict[str, Any] = {
+            "axis": axis,
+            "iou": result["iou"],
+            "matchedTransform": result["transform"],
+            "regionalError": regional_error(mesh_mask, photo_mask),
+        }
+        if include_masks:
+            entry["masks"] = {"mesh": mesh_mask, "photo": photo_mask, **diff_masks(mesh_mask, photo_mask)}
+        per_view[slot] = entry
 
     mean_iou = round(sum(v["iou"] for v in per_view.values()) / len(per_view), 4) if per_view else 0.0
     return {"perView": per_view, "meanIoU": mean_iou, "viewsCompared": list(per_view.keys())}

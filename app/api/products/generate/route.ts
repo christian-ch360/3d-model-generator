@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
@@ -627,6 +628,52 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
     }
   }
 
+  // Phase 12: the six-view diagnostic (WHERE the reconstruction differs,
+  // not just whether it does) and its visual comparison artifact. Neither
+  // gates the response -- a failure here degrades to "diagnostic
+  // unavailable", the same graceful-degradation pattern reconstructionFidelity
+  // already uses.
+  let reconstructionDiagnostic: MultiViewGenerationResult["reconstructionDiagnostic"];
+  const diagnosticRun = runPython(RECON_ROOT, "diagnose_reconstruction.py", [
+    smoothedMeshPath,
+    "--descriptor",
+    descriptorPath,
+    "--carve-summary",
+    carveSummaryPath,
+    "--alignment",
+    alignmentPath,
+    "--silhouettes-dir",
+    silhouetteDir,
+    "--json",
+  ]);
+  if (diagnosticRun.status === 0) {
+    try {
+      reconstructionDiagnostic = JSON.parse(diagnosticRun.stdout);
+    } catch {
+      // stays undefined -- reported as unavailable, not faked
+    }
+  }
+
+  const comparisonArtifactPath = path.join(hullDir, "comparison-artifact.png");
+  runPython(RECON_ROOT, "build_comparison_artifact.py", [
+    smoothedMeshPath,
+    "--descriptor",
+    descriptorPath,
+    "--carve-summary",
+    carveSummaryPath,
+    "--alignment",
+    alignmentPath,
+    "--silhouettes-dir",
+    silhouetteDir,
+    "--reference-dir",
+    inputDir,
+    "--out",
+    comparisonArtifactPath,
+  ]);
+  const comparisonArtifactRelPath = existsSync(comparisonArtifactPath)
+    ? path.relative(GENERATED_ROOT, comparisonArtifactPath)
+    : undefined;
+
   return NextResponse.json({
     generationId,
     stage: "mesh-smoothed",
@@ -650,5 +697,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
     meshValidation,
     smoothing,
     reconstructionFidelity,
+    reconstructionDiagnostic,
+    comparisonArtifactPath: comparisonArtifactRelPath,
   });
 }

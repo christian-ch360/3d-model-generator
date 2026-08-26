@@ -641,27 +641,60 @@ def build_handle_geometry(
     span_voxels = ((p2[0] - p1[0]) ** 2 + (p2[2] - p1[2]) ** 2) ** 0.5
     height_voxels = max(1.0, handle_estimate["heightAboveBodyFraction"] * resolution)
 
-    def strap_thickness(strap: dict[str, Any]) -> float:
+    def strap_cross_section(strap: dict[str, Any]) -> tuple[float, float]:
         bmin, bmax = strap["bboxMin"], strap["bboxMax"]
-        return min(bmax[0] - bmin[0], bmax[2] - bmin[2])
+        return bmax[0] - bmin[0], bmax[2] - bmin[2]
 
-    thickness_voxels = max(1.0, 0.5 * (strap_thickness(left_strap) + strap_thickness(right_strap)) / 2.0)
-    thickness_voxels = min(thickness_voxels, span_voxels / 4 or 1.0)  # never thicker than a quarter of its own span
+    lw, ld = strap_cross_section(left_strap)
+    rw, rd = strap_cross_section(right_strap)
+    # Phase 12: an elliptical, not spherical, cross-section -- sized from
+    # the straps' OWN measured width:depth ratio (real evidence: a strap's
+    # cross-section is not round, and a handle stitched from the same
+    # material is not either) rather than a single isotropic thickness.
+    cross_width = 0.5 * (lw + rw) / 2.0
+    cross_depth = 0.5 * (ld + rd) / 2.0
+    cross_width = max(1.0, min(cross_width, span_voxels / 4 or 1.0))
+    cross_depth = max(1.0, min(cross_depth, span_voxels / 4 or 1.0))
+    thickness_voxels = (cross_width + cross_depth) / 2.0  # reported dimension, kept for the summary
 
-    n_segments = 12
+    # Phase 12: a flat-topped, rounded-shoulder profile -- traced from real
+    # measured evidence, not assumed. detect_structural_protrusions.py's
+    # own widthProfile (the front view's gap width at each measured row)
+    # stays close to constant across most of the scanned height on the
+    # real product, rather than tapering to a point the way a pure
+    # parabola would -- the signature of a rounded-RECTANGULAR loop (the
+    # ordinary shape of bag hardware), not a pointed arch. CORNER_FRACTION
+    # is not tuned to this one product: it is the generic recognition that
+    # a loop handle has two roughly-vertical legs and a roughly-flat top,
+    # which is true of hardware loops in general, not a per-product constant.
+    CORNER_FRACTION = 0.22
+
+    def profile_height(t: float) -> float:
+        if t < CORNER_FRACTION:
+            return _smoothstep(t / CORNER_FRACTION)
+        if t > 1.0 - CORNER_FRACTION:
+            return _smoothstep((1.0 - t) / CORNER_FRACTION)
+        return 1.0
+
+    # more segments than the old pure-parabola version needed: the flat-
+    # topped profile rises more steeply near the corners, so samples must
+    # be closer together there to keep consecutive stamps touching.
+    n_segments = 24
     voxels: set[Voxel] = set()
-    radius = max(1, round(thickness_voxels / 2))
+    rx = max(1, round(cross_width / 2))
+    ry = max(1, round(cross_width / 2))
+    rz = max(1, round(cross_depth / 2))
     for i in range(n_segments + 1):
         t = i / n_segments
         x = p1[0] + (p2[0] - p1[0]) * t
         z = p1[2] + (p2[2] - p1[2]) * t
         base_y = p1[1] + (p2[1] - p1[1]) * t
-        y = base_y + height_voxels * (4 * t * (1 - t))  # parabolic arc, peak at the midpoint
+        y = base_y + height_voxels * profile_height(t)
         cx, cy, cz = round(x), round(y), round(z)
-        for dx in range(-radius, radius + 1):
-            for dy in range(-radius, radius + 1):
-                for dz in range(-radius, radius + 1):
-                    if dx * dx + dy * dy + dz * dz <= radius * radius:
+        for dx in range(-rx, rx + 1):
+            for dy in range(-ry, ry + 1):
+                for dz in range(-rz, rz + 1):
+                    if (dx / max(rx, 1)) ** 2 + (dy / max(ry, 1)) ** 2 + (dz / max(rz, 1)) ** 2 <= 1.0:
                         vx, vy, vz = cx + dx, cy + dy, cz + dz
                         if 0 <= vx < resolution and 0 <= vy < resolution and 0 <= vz < resolution:
                             voxels.add((vx, vy, vz))

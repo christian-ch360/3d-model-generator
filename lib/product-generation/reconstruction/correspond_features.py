@@ -134,3 +134,66 @@ def correspond_straps(
             }
         )
     return {"sides": sides}
+
+
+# ---------------------------------------------------------------------------
+# Phase 12 (Task 7): one reusable correspondence function, generalized from
+# correspond_handle's own logic, for any new feature type (hardware
+# candidates, future side-panel features, ...) so they carry the same
+# explicit provenance without a parallel bespoke implementation. Matches by
+# POSITION agreement only (centre/size), never by requiring identical
+# silhouette shape across views -- the same lesson the handle's own
+# front-vs-back shape mismatch already taught this pipeline.
+# ---------------------------------------------------------------------------
+
+def correspond_generic_feature(
+    candidates_by_view: dict[str, dict[str, float] | None],
+    position_key: str = "centreFraction",
+    size_keys: tuple[str, ...] = ("widthFraction", "heightFraction"),
+    agreement_tolerance: float = AGREEMENT_TOLERANCE,
+) -> dict[str, Any] | None:
+    """Generic version of correspond_handle: combines whichever views
+    reported a candidate (each a dict with at least `position_key` and the
+    given `size_keys`) into one estimate. Returns None if no view has any
+    evidence -- never fabricates a candidate. `type`/label are left to the
+    caller to attach; this only handles the confidence/position/size math
+    shared by every feature type."""
+    supporting = {slot: c for slot, c in candidates_by_view.items() if c is not None}
+    if not supporting:
+        return None
+
+    positions = [c[position_key] for c in supporting.values()]
+    sizes = {key: [c[key] for c in supporting.values() if key in c] for key in size_keys}
+
+    estimate: dict[str, Any] = {position_key: round(sum(positions) / len(positions), 4)}
+    for key, values in sizes.items():
+        if values:
+            estimate[key] = round(sum(values) / len(values), 4)
+
+    if len(supporting) == 1:
+        confidence = SINGLE_VIEW_CONFIDENCE_CAP
+        agreement = None
+    else:
+        position_spread = max(positions) - min(positions)
+        size_spreads = [
+            (max(values) - min(values)) / max(values, default=1) if max(values, default=0) else 0.0
+            for values in sizes.values()
+            if values
+        ]
+        agreement = max([position_spread] + size_spreads) if size_spreads else position_spread
+        confidence = MULTI_VIEW_CONFIDENCE_CAP if agreement <= agreement_tolerance else SINGLE_VIEW_CONFIDENCE_CAP
+
+    if confidence < INDEPENDENT_COMPONENT_MIN_CONFIDENCE:
+        representation = "unresolved" if confidence < GEOMETRY_MIN_CONFIDENCE else "appearance-only"
+    else:
+        representation = "independent-component"
+
+    estimate.update(
+        {
+            "confidence": round(confidence, 4),
+            "sourceViews": sorted(supporting.keys()),
+            "agreement": round(agreement, 4) if agreement is not None else None,
+            "geometricRepresentation": representation,
+        }
+    )
+    return estimate
