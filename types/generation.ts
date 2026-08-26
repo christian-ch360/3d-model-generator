@@ -115,6 +115,35 @@ export interface HullMeshSummary {
   meshPath: string;
 }
 
+/** Phase 6 (part 1) output (lib/product-generation/reconstruction/validate_mesh.py):
+ * real topology + self-intersection checks against the carved hull, using
+ * the vendored, unmodified geometry_integrity.mesh_edge_counts and
+ * self_intersection.analyze_mesh -- not assumed from visual_hull.py's own
+ * "this should be a closed 2-manifold" doc comment. */
+export interface MeshValidation {
+  watertight: boolean;
+  boundaryEdges: number;
+  nonManifoldEdges: number;
+  edgeCount: number;
+  vertexCount: number;
+  triangleCount: number;
+  selfIntersecting: boolean;
+  insideVertexCount: number;
+  sampledVertexCount: number;
+}
+
+/** Phase 6 (part 2) output (lib/product-generation/reconstruction/smooth_mesh.py):
+ * plain Laplacian smoothing of the (validated) carved mesh, to soften its
+ * voxel-blocky faces. Uniform Laplacian smoothing shrinks a closed mesh
+ * inward -- diagonalShrinkFraction reports how much, rather than hiding it. */
+export interface MeshSmoothingSummary {
+  iterations: number;
+  lambda: number;
+  diagonalShrinkFraction: number;
+  /** Path relative to generated-products/ for the smoothed mesh JSON (vertices + indices). */
+  smoothedMeshPath: string;
+}
+
 export type MultiViewGenerationStage =
   | "awaiting-views" // fewer than the required views have been provided
   | "views-rejected" // all required views provided, but one or more failed the admission gate
@@ -122,7 +151,10 @@ export type MultiViewGenerationStage =
   | "alignment-failed" // view alignment / dimension estimation crashed unexpectedly
   | "hull-carve-failed" // descriptor building or visual-hull carving crashed unexpectedly
   | "component-detection-failed" // structural component candidate detection crashed unexpectedly
-  | "components-detected"; // every required (and any provided optional) view was processed through silhouette extraction, alignment, visual-hull carving, AND structural component candidate detection -- mesh validation/smoothing and Three.js viewer integration aren't built yet
+  | "mesh-validation-failed" // the validation script itself crashed unexpectedly
+  | "mesh-invalid" // validation ran, but the carved mesh is not watertight and/or is self-intersecting -- a real geometry defect, not a script crash
+  | "smoothing-failed" // mesh smoothing crashed unexpectedly
+  | "mesh-smoothed"; // every required (and any provided optional) view was processed all the way through silhouette extraction, alignment, visual-hull carving, structural component candidate detection, mesh validation, AND smoothing -- Three.js viewer integration isn't built yet
 
 export interface MultiViewGenerationResult {
   /** Stable id derived from the content of every provided view, in a fixed
@@ -138,4 +170,8 @@ export interface MultiViewGenerationResult {
   alignment?: AlignmentResult;
   /** Present once Phase 4 has run successfully. */
   hull?: HullMeshSummary;
+  /** Present once Phase 6 (part 1) has run (whether or not the mesh turned out valid). */
+  meshValidation?: MeshValidation;
+  /** Present once Phase 6 (part 2) has run successfully -- only reached when meshValidation.watertight && !selfIntersecting. */
+  smoothing?: MeshSmoothingSummary;
 }

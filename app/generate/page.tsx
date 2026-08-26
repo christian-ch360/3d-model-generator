@@ -118,13 +118,31 @@ export default function GeneratePage() {
       hullCarvedDetail = result.message;
     } else if (status === "working") hullCarved = "active";
 
+    const reachedMeshValidation = !!result?.meshValidation;
+
     let componentsDetected: StageState = "pending";
     let componentsDetectedDetail: string | undefined;
-    if (result?.stage === "components-detected") componentsDetected = "done";
+    if (reachedMeshValidation || result?.stage === "mesh-validation-failed") componentsDetected = "done";
     else if (result?.stage === "component-detection-failed") {
       componentsDetected = "failed";
       componentsDetectedDetail = result.message;
     } else if (status === "working") componentsDetected = "active";
+
+    let meshValidated: StageState = "pending";
+    let meshValidatedDetail: string | undefined;
+    if (result?.stage === "mesh-smoothed" || result?.stage === "smoothing-failed") meshValidated = "done";
+    else if (result?.stage === "mesh-validation-failed" || result?.stage === "mesh-invalid") {
+      meshValidated = "failed";
+      meshValidatedDetail = result.message;
+    } else if (status === "working") meshValidated = "active";
+
+    let smoothed: StageState = "pending";
+    let smoothedDetail: string | undefined;
+    if (result?.stage === "mesh-smoothed") smoothed = "done";
+    else if (result?.stage === "smoothing-failed") {
+      smoothed = "failed";
+      smoothedDetail = result.message;
+    } else if (status === "working") smoothed = "active";
 
     return [
       { id: "selected", label: "Required views selected", state: selected },
@@ -133,6 +151,8 @@ export default function GeneratePage() {
       { id: "aligned", label: "Multi-view geometry calculated", state: aligned, detail: alignedDetail },
       { id: "hull", label: "3D structure carved", state: hullCarved, detail: hullCarvedDetail },
       { id: "components", label: "Structural components detected", state: componentsDetected, detail: componentsDetectedDetail },
+      { id: "mesh-valid", label: "Mesh validated", state: meshValidated, detail: meshValidatedDetail },
+      { id: "smoothed", label: "Mesh smoothed", state: smoothed, detail: smoothedDetail },
     ];
   }, [canBuild, providedRequiredCount, status, result]);
 
@@ -321,9 +341,39 @@ export default function GeneratePage() {
                 </div>
               )}
 
-              {result?.stage === "components-detected" && (
+              {(result?.stage === "mesh-validation-failed" || result?.stage === "mesh-invalid") && (
+                <div className="mt-4 border border-red-200 bg-red-50 px-4 py-3.5">
+                  <p className="text-[12.5px] font-medium text-red-700">
+                    {result.stage === "mesh-invalid" ? "Mesh failed validation" : "Mesh validation failed"}
+                  </p>
+                  <p className="mt-1 text-[12px] leading-relaxed text-red-600">{result.message}</p>
+                </div>
+              )}
+
+              {result?.meshValidation && (
                 <div className="mt-4 border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
-                  <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--secondary)]">{result.message}</p>
+                  <p className="text-[12.5px] leading-relaxed text-[var(--foreground)]">
+                    Mesh validated: {result.meshValidation.watertight ? "watertight" : "NOT watertight"},{" "}
+                    {result.meshValidation.selfIntersecting ? "self-intersecting" : "no self-intersection"} (
+                    {result.meshValidation.sampledVertexCount} vertices sampled).
+                  </p>
+                </div>
+              )}
+
+              {result?.stage === "smoothing-failed" && (
+                <div className="mt-4 border border-red-200 bg-red-50 px-4 py-3.5">
+                  <p className="text-[12.5px] font-medium text-red-700">Mesh smoothing failed</p>
+                  <p className="mt-1 text-[12px] leading-relaxed text-red-600">{result.message}</p>
+                </div>
+              )}
+
+              {result?.stage === "mesh-smoothed" && result.smoothing && (
+                <div className="mt-4 border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
+                  <p className="text-[12.5px] leading-relaxed text-[var(--foreground)]">
+                    Smoothed with {result.smoothing.iterations} Laplacian iteration(s) --{" "}
+                    {(result.smoothing.diagonalShrinkFraction * 100).toFixed(2)}% bounding-diagonal shrink.
+                  </p>
+                  <p className="mt-2 text-[11.5px] leading-relaxed text-[var(--secondary)]">{result.message}</p>
                 </div>
               )}
             </div>

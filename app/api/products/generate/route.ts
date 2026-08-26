@@ -7,6 +7,8 @@ import type {
   AlignmentResult,
   ComponentCandidate,
   HullMeshSummary,
+  MeshSmoothingSummary,
+  MeshValidation,
   MultiViewGenerationResult,
   ViewSilhouette,
   ViewSlot,
@@ -23,24 +25,26 @@ import { ALL_VIEW_SLOTS, REQUIRED_VIEW_SLOTS } from "@/types/generation";
 // image and hand it to an LLM (lib/product-generation/specAuthoring.ts,
 // now legacy) to author an ObjectSculptSpec. Production reconstruction no
 // longer calls an LLM at all. This is Phase 1 (multi-view ingestion +
-// validation), Phase 2 (per-view silhouette extraction), Phase 3 (view
-// alignment + dimension estimation), Phase 4 (visual-hull geometry
-// reconstruction), and Phase 5 (structural component candidate detection)
-// of its deterministic replacement: it accepts 4-6 named-view images
-// (front/back/left/right required, top/bottom optional), runs each through
-// the same vendored deterministic probe/admission scripts as before (per-
-// view, not once), extracts a real foreground-mask silhouette for every
-// admitted view (lib/product-generation/reconstruction/extract_silhouette.py),
+// validation) through Phase 6 (mesh validation + smoothing) of its
+// deterministic replacement: it accepts 4-6 named-view images (front/back/
+// left/right required, top/bottom optional), runs each through the same
+// vendored deterministic probe/admission scripts as before (per-view, not
+// once), extracts a real foreground-mask silhouette for every admitted
+// view (lib/product-generation/reconstruction/extract_silhouette.py),
 // combines those into estimated relative object dimensions
 // (lib/product-generation/reconstruction/align_views.py), carves a real
 // visual-hull mesh from front/left/top (lib/product-generation/
 // reconstruction/build_hull_descriptor.py feeding the vendored, unmodified
-// forge/stage3_build/visual_hull.py), and flags unlabeled structural
+// forge/stage3_build/visual_hull.py), flags unlabeled structural
 // protrusions per view via morphological opening
-// (lib/product-generation/reconstruction/detect_components.py). Mesh
-// validation/smoothing and Three.js viewer integration haven't been built
-// yet, so a fully processed view set ends in an honest "components-detected"
-// result (with a real mesh on disk) rather than a wired-up model.
+// (lib/product-generation/reconstruction/detect_components.py), then
+// validates the carved mesh's topology and self-intersection (lib/
+// product-generation/reconstruction/validate_mesh.py, wrapping the
+// vendored geometry_integrity/self_intersection modules) and smooths it
+// (lib/product-generation/reconstruction/smooth_mesh.py). Three.js viewer
+// integration hasn't been built yet, so a fully processed view set ends in
+// an honest "mesh-smoothed" result (with a real, validated, smoothed mesh
+// on disk) rather than a wired-up model.
 
 export const runtime = "nodejs";
 
@@ -396,20 +400,104 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
 
   const totalComponents = Object.values(views).reduce((sum, v) => sum + (v?.componentCandidates?.length ?? 0), 0);
 
+  // Phase 6a: validate the carved mesh's topology and self-intersection.
+  // visual_hull.py's own docstring claims its output is a closed
+  // 2-manifold by construction -- this checks that claim against the
+  // actual mesh rather than trusting the comment.
+  const validationPath = path.join(hullDir, "validation.json");
+  const validateRun = runPython(RECON_ROOT, "validate_mesh.py", [meshPath, "--out", validationPath, "--json"]);
+  let meshValidation: MeshValidation | undefined;
+  if (validateRun.status === 0) {
+    try {
+      meshValidation = JSON.parse(validateRun.stdout);
+    } catch {
+      // meshValidation stays undefined -> handled as a failure below
+    }
+  }
+
+  if (!meshValidation) {
+    return NextResponse.json({
+      generationId,
+      stage: "mesh-validation-failed",
+      message: `Mesh validation failed: ${validateRun.stderr || validateRun.stdout || "validate_mesh.py produced no output"}`,
+      viewsProvided,
+      viewsRequired: REQUIRED_VIEW_SLOTS,
+      views,
+      alignment,
+      hull,
+    });
+  }
+
+  if (!meshValidation.watertight || meshValidation.selfIntersecting) {
+    return NextResponse.json({
+      generationId,
+      stage: "mesh-invalid",
+      message:
+        `The carved mesh failed validation: ${meshValidation.boundaryEdges} boundary edge(s), ` +
+        `${meshValidation.nonManifoldEdges} non-manifold edge(s), self-intersecting: ${meshValidation.selfIntersecting}. ` +
+        "This is a real geometry defect in the carve, not a crash.",
+      viewsProvided,
+      viewsRequired: REQUIRED_VIEW_SLOTS,
+      views,
+      alignment,
+      hull,
+      meshValidation,
+    });
+  }
+
+  // Phase 6b: smooth the (now-validated) mesh. Only runs on a mesh already
+  // confirmed watertight and non-self-intersecting -- smoothing a mesh
+  // with topology defects could hide or worsen them in ways this script
+  // has no way to detect.
+  const smoothedMeshPath = path.join(hullDir, "mesh.smoothed.json");
+  const smoothRun = runPython(RECON_ROOT, "smooth_mesh.py", [meshPath, "--out", smoothedMeshPath, "--json"]);
+  let smoothing: MeshSmoothingSummary | undefined;
+  if (smoothRun.status === 0) {
+    try {
+      const parsed = JSON.parse(smoothRun.stdout);
+      smoothing = {
+        iterations: parsed.iterations,
+        lambda: parsed.lambda,
+        diagonalShrinkFraction: parsed.diagonalShrinkFraction,
+        smoothedMeshPath: path.relative(GENERATED_ROOT, smoothedMeshPath),
+      };
+    } catch {
+      // smoothing stays undefined -> handled as a failure below
+    }
+  }
+
+  if (!smoothing) {
+    return NextResponse.json({
+      generationId,
+      stage: "smoothing-failed",
+      message: `Mesh smoothing failed: ${smoothRun.stderr || smoothRun.stdout || "smooth_mesh.py produced no output"}`,
+      viewsProvided,
+      viewsRequired: REQUIRED_VIEW_SLOTS,
+      views,
+      alignment,
+      hull,
+      meshValidation,
+    });
+  }
+
   return NextResponse.json({
     generationId,
-    stage: "components-detected",
+    stage: "mesh-smoothed",
     message:
-      `A visual-hull mesh was carved from ${hull.viewAxes.join("+")} views: ${hull.triangleCount} triangles, ` +
-      `${(hull.occupiedFraction * 100).toFixed(1)}% of the ${hull.resolution}³ voxel grid occupied. ` +
+      `A visual-hull mesh was carved from ${hull.viewAxes.join("+")} views (${hull.triangleCount} triangles, ` +
+      `${(hull.occupiedFraction * 100).toFixed(1)}% of the ${hull.resolution}³ voxel grid occupied), validated as ` +
+      `watertight and non-self-intersecting, and smoothed (${(smoothing.diagonalShrinkFraction * 100).toFixed(2)}% ` +
+      `bounding-diagonal shrink from ${smoothing.iterations} Laplacian iteration(s)). ` +
       `${totalComponents} unlabeled structural component candidate(s) detected across all views. ` +
-      "Mesh validation/smoothing and Three.js viewer integration have not been built yet, so this mesh isn't " +
-      "loadable in the customizer's viewer yet." +
+      "Three.js viewer integration has not been built yet, so this mesh isn't loadable in the customizer's " +
+      "viewer yet." +
       (alignment.warnings.length > 0 ? ` Alignment warnings: ${alignment.warnings.join(" ")}` : ""),
     viewsProvided,
     viewsRequired: REQUIRED_VIEW_SLOTS,
     views,
     alignment,
     hull,
+    meshValidation,
+    smoothing,
   });
 }
