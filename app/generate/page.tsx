@@ -1,11 +1,14 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { SiteHeader } from "@/components/site/SiteHeader";
 import { ViewSlotUpload } from "@/components/product-generation/ViewSlotUpload";
+import { HullMeshViewer } from "@/components/product-generation/HullMeshViewer";
 import { GenerationStages, type Stage, type StageState } from "@/components/product-generation/GenerationStages";
 import { ALL_VIEW_SLOTS, REQUIRED_VIEW_SLOTS } from "@/types/generation";
 import type { MultiViewGenerationResult, ViewSlot } from "@/types/generation";
+
+type ViewerStatus = "idle" | "loading" | "loaded" | "error";
 
 const VIEW_LABELS: Record<ViewSlot, string> = {
   front: "Front",
@@ -31,9 +34,16 @@ export default function GeneratePage() {
   const [status, setStatus] = useState<Status>("idle");
   const [result, setResult] = useState<MultiViewGenerationResult | null>(null);
   const [fetchError, setFetchError] = useState<string | null>(null);
+  const [viewerStatus, setViewerStatus] = useState<ViewerStatus>("idle");
+  const [viewerError, setViewerError] = useState<string | null>(null);
 
   const providedRequiredCount = REQUIRED_VIEW_SLOTS.filter((slot) => files[slot]).length;
   const canBuild = providedRequiredCount === REQUIRED_VIEW_SLOTS.length;
+
+  const handleViewerStatus = useCallback((next: "loading" | "loaded" | "error", message?: string) => {
+    setViewerStatus(next);
+    setViewerError(message ?? null);
+  }, []);
 
   function setFileForSlot(slot: ViewSlot, file: File | null) {
     setFiles((prev) => {
@@ -45,6 +55,8 @@ export default function GeneratePage() {
     setResult(null);
     setStatus("idle");
     setFetchError(null);
+    setViewerStatus("idle");
+    setViewerError(null);
   }
 
   async function handleBuild() {
@@ -52,6 +64,8 @@ export default function GeneratePage() {
     setStatus("working");
     setFetchError(null);
     setResult(null);
+    setViewerStatus("idle");
+    setViewerError(null);
     try {
       const formData = new FormData();
       for (const slot of ALL_VIEW_SLOTS) {
@@ -144,6 +158,17 @@ export default function GeneratePage() {
       smoothedDetail = result.message;
     } else if (status === "working") smoothed = "active";
 
+    let viewer: StageState = "pending";
+    let viewerDetail: string | undefined;
+    if (result?.stage === "mesh-smoothed") {
+      if (viewerStatus === "loading" || viewerStatus === "idle") viewer = "active";
+      else if (viewerStatus === "loaded") viewer = "done";
+      else if (viewerStatus === "error") {
+        viewer = "failed";
+        viewerDetail = viewerError ?? "The carved mesh failed to load in the viewer.";
+      }
+    }
+
     return [
       { id: "selected", label: "Required views selected", state: selected },
       { id: "validated", label: "Required views validated", state: validated, detail: validatedDetail },
@@ -153,8 +178,9 @@ export default function GeneratePage() {
       { id: "components", label: "Structural components detected", state: componentsDetected, detail: componentsDetectedDetail },
       { id: "mesh-valid", label: "Mesh validated", state: meshValidated, detail: meshValidatedDetail },
       { id: "smoothed", label: "Mesh smoothed", state: smoothed, detail: smoothedDetail },
+      { id: "viewer", label: "Loading 3D viewer", state: viewer, detail: viewerDetail },
     ];
-  }, [canBuild, providedRequiredCount, status, result]);
+  }, [canBuild, providedRequiredCount, status, result, viewerStatus, viewerError]);
 
   const showStages = status === "working" || result != null;
 
@@ -368,12 +394,17 @@ export default function GeneratePage() {
               )}
 
               {result?.stage === "mesh-smoothed" && result.smoothing && (
-                <div className="mt-4 border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
-                  <p className="text-[12.5px] leading-relaxed text-[var(--foreground)]">
-                    Smoothed with {result.smoothing.iterations} Laplacian iteration(s) --{" "}
-                    {(result.smoothing.diagonalShrinkFraction * 100).toFixed(2)}% bounding-diagonal shrink.
-                  </p>
-                  <p className="mt-2 text-[11.5px] leading-relaxed text-[var(--secondary)]">{result.message}</p>
+                <div className="mt-4">
+                  <div className="border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
+                    <p className="text-[12.5px] leading-relaxed text-[var(--foreground)]">
+                      Smoothed with {result.smoothing.iterations} Laplacian iteration(s) --{" "}
+                      {(result.smoothing.diagonalShrinkFraction * 100).toFixed(2)}% bounding-diagonal shrink.
+                    </p>
+                    <p className="mt-2 text-[11.5px] leading-relaxed text-[var(--secondary)]">{result.message}</p>
+                  </div>
+                  <div className="mt-4">
+                    <HullMeshViewer meshPath={result.smoothing.smoothedMeshPath} onStatusChange={handleViewerStatus} />
+                  </div>
                 </div>
               )}
             </div>

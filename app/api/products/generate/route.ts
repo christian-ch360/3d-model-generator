@@ -41,10 +41,14 @@ import { ALL_VIEW_SLOTS, REQUIRED_VIEW_SLOTS } from "@/types/generation";
 // validates the carved mesh's topology and self-intersection (lib/
 // product-generation/reconstruction/validate_mesh.py, wrapping the
 // vendored geometry_integrity/self_intersection modules) and smooths it
-// (lib/product-generation/reconstruction/smooth_mesh.py). Three.js viewer
-// integration hasn't been built yet, so a fully processed view set ends in
-// an honest "mesh-smoothed" result (with a real, validated, smoothed mesh
-// on disk) rather than a wired-up model.
+// (lib/product-generation/reconstruction/smooth_mesh.py). The resulting
+// mesh is real, on-disk vertex/index data -- app/generate/page.tsx's
+// HullMeshViewer loads it directly into a THREE.BufferGeometry, no
+// codegen/eval step needed (contrast the legacy pipeline's
+// DynamicModelViewer, built for arbitrary LLM-authored TypeScript this
+// route no longer produces). It is not yet wired into the real product
+// configurator (config/products/*, ProductModel.tsx) -- that integration
+// is still open.
 
 export const runtime = "nodejs";
 
@@ -489,8 +493,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       `watertight and non-self-intersecting, and smoothed (${(smoothing.diagonalShrinkFraction * 100).toFixed(2)}% ` +
       `bounding-diagonal shrink from ${smoothing.iterations} Laplacian iteration(s)). ` +
       `${totalComponents} unlabeled structural component candidate(s) detected across all views. ` +
-      "Three.js viewer integration has not been built yet, so this mesh isn't loadable in the customizer's " +
-      "viewer yet." +
+      "This mesh is not yet wired into the real product configurator -- it's shown in a standalone viewer here." +
       (alignment.warnings.length > 0 ? ` Alignment warnings: ${alignment.warnings.join(" ")}` : ""),
     viewsProvided,
     viewsRequired: REQUIRED_VIEW_SLOTS,
