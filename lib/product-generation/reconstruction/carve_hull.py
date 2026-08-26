@@ -103,11 +103,14 @@ from visual_hull import (  # noqa: E402
 from reconstruct_components import (  # noqa: E402
     apply_surface_displacement,
     bridge_islands,
+    build_handle_geometry,
     classify_components,
     correlate_surface_features,
     summarize_surface_features,
 )
 from extract_surface_features import GEOMETRY_CONFIDENCE_THRESHOLD  # noqa: E402
+from detect_structural_protrusions import detect_protrusions  # noqa: E402
+from correspond_features import correspond_handle, correspond_straps  # noqa: E402
 
 Voxel = tuple[int, int, int]
 
@@ -225,7 +228,7 @@ def _validate_with_extended_resolution(descriptor: dict[str, Any]) -> None:
 def carve(
     descriptor: dict[str, Any],
     surface_features_by_slot: dict[str, dict[str, Any]] | None = None,
-    silhouette_bbox_by_slot: dict[str, dict[str, float]] | None = None,
+    silhouette_records_by_slot: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     _validate_with_extended_resolution(descriptor)
 
@@ -241,6 +244,67 @@ def carve(
         diagonal_ambiguities_resolved += extra_bridged
     labeled_components = classify_components(component_reports, low, high, step)
 
+    # Phase 11: the handle as a parametric 3D component, attached between
+    # the two straps' own top points -- built from each view's RAW
+    # silhouette mask (detect_structural_protrusions.py), never the fused
+    # descriptor mask, which is what destroys the handle's real signal (see
+    # that module's docstring). Runs BEFORE meshing, same "add occupied
+    # voxels, re-check diagonal ambiguities" pattern as strap bridging above
+    # -- not a new mesh-level mechanism, so the same watertightness
+    # guarantee holds.
+    handle_report: dict[str, Any] | None = None
+    if silhouette_records_by_slot:
+        protrusions_by_slot = {
+            slot: detect_protrusions(record) for slot, record in silhouette_records_by_slot.items()
+        }
+        handle_estimate = correspond_handle({slot: p["handle"] for slot, p in protrusions_by_slot.items()})
+        left_strap = next((c for c in labeled_components if c["label"] == "leftStrap"), None)
+        right_strap = next((c for c in labeled_components if c["label"] == "rightStrap"), None)
+
+        # Phase 11 strap audit: the Phase 9 bridging confidence is derived
+        # purely from the voxel gap it bridged. Cross-checking each strap's
+        # own measured WIDTH against every view's raw silhouette (not just
+        # "was it bridged") is real, independent evidence this pipeline
+        # already computes for the handle -- applying it here too replaces
+        # a gap-only confidence with one that also reflects whether the
+        # strap's photographed width is corroborated across views.
+        strap_estimate = correspond_straps({slot: p["straps"] for slot, p in protrusions_by_slot.items()})
+        for side in strap_estimate["sides"]:
+            component = left_strap if side["label"] == "leftStrap" else right_strap
+            if component is not None:
+                component["confidence"] = max(component.get("confidence", 0.0), side["confidence"])
+                component["sourceViews"] = side["sourceViews"]
+        handle_voxels, handle_report = build_handle_geometry(handle_estimate, left_strap, right_strap, resolution)
+        if handle_voxels:
+            occupied |= handle_voxels
+            occupied, extra_bridged = resolve_diagonal_ambiguities(occupied, resolution)
+            diagonal_ambiguities_resolved += extra_bridged
+        if handle_report:
+            labeled_components.append(handle_report)
+        elif handle_estimate is not None:
+            # detected, but confidence/attachment evidence wasn't enough for
+            # an independent component -- reported, not silently dropped.
+            labeled_components.append(
+                {
+                    "label": "handle",
+                    "type": "handle",
+                    "voxelCount": 0,
+                    "bboxMin": [0, 0, 0],
+                    "bboxMax": [0, 0, 0],
+                    "estimatedDimensions": {"width": 0.0, "height": 0.0, "depth": 0.0},
+                    "attachmentPoints": [],
+                    "confidence": handle_estimate["confidence"],
+                    "sourceViews": handle_estimate["sourceViews"],
+                    "geometricRepresentation": handle_estimate["geometricRepresentation"],
+                    "bridged": False,
+                    "reason": (
+                        f"confidence {handle_estimate['confidence']} from {handle_estimate['sourceViews']} "
+                        "was not enough for an independent 3D component, or no strap pair was available to "
+                        "attach it to"
+                    ),
+                }
+            )
+
     vertices, indices = _boundary_surface(occupied, low, step, resolution)
 
     # Phase 10: surface features (zipper lines, panel seams) detected per
@@ -252,7 +316,8 @@ def carve(
     # Phase 9's behavior.
     surface_reports: list[dict[str, Any]] = []
     surface_components: list[dict[str, Any]] = []
-    if surface_features_by_slot and silhouette_bbox_by_slot:
+    if surface_features_by_slot and silhouette_records_by_slot:
+        silhouette_bbox_by_slot = {slot: rec["bboxNormalized"] for slot, rec in silhouette_records_by_slot.items()}
         correlated = correlate_surface_features(
             surface_features_by_slot, silhouette_bbox_by_slot, GEOMETRY_CONFIDENCE_THRESHOLD
         )
@@ -281,15 +346,21 @@ def carve(
             "severing it, consistent with the hull's own upper-bound bias"
         )
     for component in labeled_components:
-        if component["bridged"]:
+        if component.get("gapVoxels") is not None and component["bridged"]:
             limitations.append(
                 f"structural component ({component['label']}, {component['voxelCount']} voxels) was carved as a "
                 f"disconnected fragment {component['gapVoxels']} voxels from the main body and bridged into it"
             )
+        elif component["bridged"]:
+            limitations.append(
+                f"structural component ({component['label']}, {component.get('voxelCount', 0)} voxels) was "
+                f"reconstructed parametrically (confidence {component.get('confidence')}, from "
+                f"{component.get('sourceViews')}) and attached to the main body"
+            )
         else:
             limitations.append(
-                f"structural component ({component['label']}, {component['voxelCount']} voxels) could not be "
-                f"connected to the main body: {component['reason']}"
+                f"structural component ({component['label']}, {component.get('voxelCount', 0)} voxels) could not be "
+                f"connected to the main body: {component.get('reason')}"
             )
     for report in surface_reports:
         limitations.append(
@@ -340,17 +411,20 @@ def main(argv: list[str]) -> int:
     try:
         descriptor = json.loads(args.descriptor.read_text())
         surface_features_by_slot = None
-        silhouette_bbox_by_slot = None
-        if args.surface_features_dir and args.silhouettes_dir:
+        silhouette_records_by_slot = None
+        if args.silhouettes_dir:
+            silhouette_records_by_slot = {}
+            for slot in ("front", "back", "left", "right", "top", "bottom"):
+                sil_path = args.silhouettes_dir / f"{slot}.json"
+                if sil_path.exists():
+                    silhouette_records_by_slot[slot] = json.loads(sil_path.read_text())
+        if args.surface_features_dir and silhouette_records_by_slot:
             surface_features_by_slot = {}
-            silhouette_bbox_by_slot = {}
             for slot in ("front", "back", "left", "right", "top", "bottom"):
                 feat_path = args.surface_features_dir / f"{slot}.features.json"
-                sil_path = args.silhouettes_dir / f"{slot}.json"
-                if feat_path.exists() and sil_path.exists():
+                if feat_path.exists() and slot in silhouette_records_by_slot:
                     surface_features_by_slot[slot] = json.loads(feat_path.read_text())
-                    silhouette_bbox_by_slot[slot] = json.loads(sil_path.read_text())["bboxNormalized"]
-        result = carve(descriptor, surface_features_by_slot, silhouette_bbox_by_slot)
+        result = carve(descriptor, surface_features_by_slot, silhouette_records_by_slot)
     except Exception as exc:  # noqa: BLE001
         print(f"error: {exc}", file=sys.stderr)
         return 2

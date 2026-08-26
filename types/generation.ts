@@ -236,7 +236,34 @@ export interface ReconstructionFidelity {
     bottomRatioVsDerivedRatioDelta: number;
     score: number;
   };
-  /** 0-100. Composite of the five weighted sub-scores above. */
+  /** Phase 11: reported independently -- NOT part of the composite and
+   * never used to adjust `weights` -- since the user was explicit that
+   * component-level results matter more than the composite number, and
+   * that weights must not be tuned to produce a better score. */
+  handleRecovery: {
+    detected: boolean;
+    reconstructed: boolean;
+    confidence: number;
+    sourceViews?: string[];
+    estimatedDimensions?: { width: number; height: number; depth: number };
+    attachmentPoints?: number[][];
+    score: number;
+    reason?: string | null;
+  };
+  strapRecovery: {
+    leftStrap: { bridged: boolean; confidence: number };
+    rightStrap: { bridged: boolean; confidence: number };
+    score: number;
+  };
+  frontStructureRecovery: {
+    expected: string[];
+    recovered: string[];
+    confidenceByFeature: Record<string, number>;
+    score: number;
+  };
+  /** 0-100. Composite of the five WEIGHTED sub-scores above (silhouette/
+   * proportion/componentRecovery/surfaceFeatureRecovery/consistency) --
+   * handle/strap/frontStructure recovery are diagnostic only. */
   compositeScore: number;
 }
 

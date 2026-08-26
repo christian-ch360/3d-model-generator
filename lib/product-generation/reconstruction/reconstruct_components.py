@@ -596,3 +596,90 @@ def summarize_surface_features(
             }
         )
     return out
+
+
+# ---------------------------------------------------------------------------
+# Phase 11: the handle as an actual parametric 3D component -- a swept arc
+# between the two straps' own top attachment points -- rather than a voxel
+# island the carve happens to produce (it does not: see
+# detect_structural_protrusions.py's docstring for why the handle's own
+# silhouette is destroyed by opposing-view AND-fusion before it ever reaches
+# the carve) or a surface groove (the handle is a genuinely separate,
+# free-standing 3D structure, not a shallow mark on the existing surface).
+# ---------------------------------------------------------------------------
+
+def _strap_top_point(strap_component: dict[str, Any]) -> tuple[float, float, float]:
+    bmin, bmax = strap_component["bboxMin"], strap_component["bboxMax"]
+    return ((bmin[0] + bmax[0]) / 2.0, bmax[1], (bmin[2] + bmax[2]) / 2.0)
+
+
+def build_handle_geometry(
+    handle_estimate: dict[str, Any] | None,
+    left_strap: dict[str, Any] | None,
+    right_strap: dict[str, Any] | None,
+    resolution: int,
+) -> tuple[set[Voxel], dict[str, Any] | None]:
+    """Builds a segmented-arc handle between the two straps' own top
+    points, sized from real measured evidence (correspond_features.py's
+    cross-view estimate for width/height; the straps' OWN measured
+    thickness for the handle's, since no independent thickness evidence
+    exists and inventing one would be exactly the "hallucinated dimension"
+    this phase is meant to avoid -- a handle is not thicker than the straps
+    it's stitched to). Returns (extra_occupied_voxels, report). Empty/None
+    if there isn't a strap on each side to attach to, or the estimate
+    itself didn't clear the independent-component confidence bar."""
+    if (
+        handle_estimate is None
+        or handle_estimate.get("geometricRepresentation") != "independent-component"
+        or left_strap is None
+        or right_strap is None
+    ):
+        return set(), None
+
+    p1 = _strap_top_point(left_strap)
+    p2 = _strap_top_point(right_strap)
+    span_voxels = ((p2[0] - p1[0]) ** 2 + (p2[2] - p1[2]) ** 2) ** 0.5
+    height_voxels = max(1.0, handle_estimate["heightAboveBodyFraction"] * resolution)
+
+    def strap_thickness(strap: dict[str, Any]) -> float:
+        bmin, bmax = strap["bboxMin"], strap["bboxMax"]
+        return min(bmax[0] - bmin[0], bmax[2] - bmin[2])
+
+    thickness_voxels = max(1.0, 0.5 * (strap_thickness(left_strap) + strap_thickness(right_strap)) / 2.0)
+    thickness_voxels = min(thickness_voxels, span_voxels / 4 or 1.0)  # never thicker than a quarter of its own span
+
+    n_segments = 12
+    voxels: set[Voxel] = set()
+    radius = max(1, round(thickness_voxels / 2))
+    for i in range(n_segments + 1):
+        t = i / n_segments
+        x = p1[0] + (p2[0] - p1[0]) * t
+        z = p1[2] + (p2[2] - p1[2]) * t
+        base_y = p1[1] + (p2[1] - p1[1]) * t
+        y = base_y + height_voxels * (4 * t * (1 - t))  # parabolic arc, peak at the midpoint
+        cx, cy, cz = round(x), round(y), round(z)
+        for dx in range(-radius, radius + 1):
+            for dy in range(-radius, radius + 1):
+                for dz in range(-radius, radius + 1):
+                    if dx * dx + dy * dy + dz * dz <= radius * radius:
+                        vx, vy, vz = cx + dx, cy + dy, cz + dz
+                        if 0 <= vx < resolution and 0 <= vy < resolution and 0 <= vz < resolution:
+                            voxels.add((vx, vy, vz))
+
+    report = {
+        "label": "handle",
+        "type": "handle",
+        "attachmentPoints": [list(p1), list(p2)],
+        "estimatedDimensions": {
+            "width": round(span_voxels, 3),
+            "height": round(height_voxels, 3),
+            "depth": round(thickness_voxels, 3),
+        },
+        "confidence": handle_estimate["confidence"],
+        "sourceViews": handle_estimate["sourceViews"],
+        "geometricRepresentation": "voxel-bridge",
+        "bridged": True,
+        "voxelCount": len(voxels),
+        "reason": None,
+    }
+    return voxels, report

@@ -463,6 +463,21 @@ export default function GeneratePage() {
                     </li>
                     <li>Multi-view consistency: {(result.reconstructionFidelity.multiViewConsistency.score * 100).toFixed(1)}%</li>
                   </ul>
+                  <p className="mt-3 text-[11px] font-medium text-[var(--foreground)]">
+                    Component-level detail (not part of the composite score above):
+                  </p>
+                  <ul className="mt-1 space-y-0.5 text-[11.5px] leading-relaxed text-[var(--secondary)]">
+                    <li>
+                      Handle: {result.reconstructionFidelity.handleRecovery.reconstructed ? "reconstructed" : "not reconstructed"}
+                      {" "}({(result.reconstructionFidelity.handleRecovery.score * 100).toFixed(1)}%
+                      {result.reconstructionFidelity.handleRecovery.sourceViews &&
+                        result.reconstructionFidelity.handleRecovery.sourceViews.length > 0 &&
+                        `, from ${result.reconstructionFidelity.handleRecovery.sourceViews.join("+")}`}
+                      )
+                    </li>
+                    <li>Straps: {(result.reconstructionFidelity.strapRecovery.score * 100).toFixed(1)}%</li>
+                    <li>Front structure (zipper/flap seam): {(result.reconstructionFidelity.frontStructureRecovery.score * 100).toFixed(1)}%</li>
+                  </ul>
                 </div>
               )}
 

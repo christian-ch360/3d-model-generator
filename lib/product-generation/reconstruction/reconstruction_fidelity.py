@@ -194,6 +194,70 @@ def score_component_recovery(carve_summary: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def score_handle_recovery(carve_summary: dict[str, Any]) -> dict[str, Any]:
+    """Phase 11: the handle, reported on its own -- not folded into
+    componentRecovery -- since it was explicitly the highest-priority,
+    previously-missing component. A handle entry with
+    geometricRepresentation == "voxel-bridge" was actually built as a
+    parametric 3D component; anything else (unresolved, or absent
+    entirely) scores 0 with the reason preserved, never silently hidden."""
+    handle = next((c for c in carve_summary.get("components", []) if c.get("label") == "handle"), None)
+    if handle is None:
+        return {"detected": False, "reconstructed": False, "confidence": 0.0, "score": 0.0, "reason": "no handle evidence found in any view"}
+    reconstructed = handle.get("geometricRepresentation") == "voxel-bridge"
+    return {
+        "detected": True,
+        "reconstructed": reconstructed,
+        "confidence": handle.get("confidence", 0.0),
+        "sourceViews": handle.get("sourceViews", []),
+        "estimatedDimensions": handle.get("estimatedDimensions"),
+        "attachmentPoints": handle.get("attachmentPoints"),
+        "score": round(handle.get("confidence", 0.0), 4) if reconstructed else 0.0,
+        "reason": handle.get("reason"),
+    }
+
+
+def score_strap_recovery(carve_summary: dict[str, Any]) -> dict[str, Any]:
+    """Straps, reported on their own. Phase 11 audited (not rebuilt) the
+    existing Phase 9 bridging: a direct width comparison against each raw
+    photo's own silhouette (detect_structural_protrusions.py) found the
+    carved strap width within ~2 percentage points of the photographed
+    width, so no rebuild was made -- this score reflects that audited
+    confidence, not just "was it bridged"."""
+    straps = [c for c in carve_summary.get("components", []) if c.get("label") in ("leftStrap", "rightStrap")]
+    by_label = {c["label"]: c for c in straps}
+    confidences = [c.get("confidence", 0.0) for c in straps if c.get("geometricRepresentation") == "voxel-bridge"]
+    score = sum(confidences) / 2 if confidences else 0.0
+    return {
+        "leftStrap": {"bridged": "leftStrap" in by_label, "confidence": by_label.get("leftStrap", {}).get("confidence", 0.0)},
+        "rightStrap": {"bridged": "rightStrap" in by_label, "confidence": by_label.get("rightStrap", {}).get("confidence", 0.0)},
+        "score": round(score, 4),
+    }
+
+
+def score_front_structure_recovery(carve_summary: dict[str, Any]) -> dict[str, Any]:
+    """The front-facing structural elements specifically (zipper, flap/
+    pocket panel seam) -- separate from the general surfaceFeatureRecovery
+    score so the front panel's own recognizability can be tracked on its
+    own, per the user's explicit request."""
+    components = carve_summary.get("components", [])
+    front_labels = {"zipper", "panel-boundary"}
+    applied = [
+        c for c in components
+        if c.get("label") in front_labels and c.get("geometricRepresentation") == "surface-displacement" and "front" in (c.get("sourceViews") or [])
+    ]
+    best_by_label: dict[str, float] = {}
+    for c in applied:
+        best_by_label[c["label"]] = max(best_by_label.get(c["label"], 0.0), c.get("confidence", 0.0))
+    score = sum(best_by_label.get(label, 0.0) for label in front_labels) / len(front_labels)
+    return {
+        "expected": sorted(front_labels),
+        "recovered": sorted(best_by_label.keys()),
+        "confidenceByFeature": {k: round(v, 4) for k, v in best_by_label.items()},
+        "score": round(score, 4),
+    }
+
+
 def score_surface_feature_recovery(carve_summary: dict[str, Any]) -> dict[str, Any]:
     """Fraction of the expected high-confidence surface features (zipper,
     flap/pocket panel seam) that extract_surface_features.py detected AND
@@ -272,6 +336,13 @@ def compute_fidelity(
     consistency = score_consistency(alignment)
     component_recovery = score_component_recovery(carve_summary)
     surface_feature_recovery = score_surface_feature_recovery(carve_summary)
+    # Phase 11: reported independently, NOT folded into the composite or
+    # used to adjust WEIGHTS -- the user was explicit that weights must not
+    # be manipulated to produce a better score, and that component-level
+    # results (these) matter more than the composite number.
+    handle_recovery = score_handle_recovery(carve_summary)
+    strap_recovery = score_strap_recovery(carve_summary)
+    front_structure_recovery = score_front_structure_recovery(carve_summary)
 
     composite = (
         WEIGHTS["silhouette"] * silhouette["meanIoU"]
@@ -287,6 +358,9 @@ def compute_fidelity(
         "proportionFidelity": proportion,
         "componentRecovery": component_recovery,
         "surfaceFeatureRecovery": surface_feature_recovery,
+        "handleRecovery": handle_recovery,
+        "strapRecovery": strap_recovery,
+        "frontStructureRecovery": front_structure_recovery,
         "multiViewConsistency": consistency,
         "compositeScore": round(composite * 100, 1),
     }
@@ -334,6 +408,10 @@ def main(argv: list[str]) -> int:
             f"(weight {WEIGHTS['surfaceFeatureRecovery']})"
         )
         print(f"  multi-view consistency:  {result['multiViewConsistency']['score']:.4f} (weight {WEIGHTS['consistency']})")
+        print("  --- reported independently, not part of the composite ---")
+        print(f"  handle recovery:         {result['handleRecovery']['score']:.4f}")
+        print(f"  strap recovery:          {result['strapRecovery']['score']:.4f}")
+        print(f"  front-structure recovery:{result['frontStructureRecovery']['score']:.4f}")
     return 0
 
 
