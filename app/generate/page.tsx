@@ -444,14 +444,24 @@ export default function GeneratePage() {
                   </p>
                   <ul className="mt-2 space-y-0.5 text-[11.5px] leading-relaxed text-[var(--secondary)]">
                     <li>Silhouette match: {(result.reconstructionFidelity.silhouetteFidelity.meanIoU * 100).toFixed(1)}%</li>
-                    <li>Proportion match: {(result.reconstructionFidelity.proportionFidelity.score * 100).toFixed(1)}%</li>
-                    <li>Multi-view consistency: {(result.reconstructionFidelity.multiViewConsistency.score * 100).toFixed(1)}%</li>
+                    <li>Proportions: {(result.reconstructionFidelity.proportionFidelity.score * 100).toFixed(1)}%</li>
                     <li>
-                      Structural components found: {result.reconstructionFidelity.componentFidelity.bridged.length}/
-                      {result.reconstructionFidelity.componentFidelity.expected.length}
-                      {result.reconstructionFidelity.componentFidelity.missingEntirely.length > 0 &&
-                        ` (missing: ${result.reconstructionFidelity.componentFidelity.missingEntirely.join(", ")})`}
+                      Component recovery: {(result.reconstructionFidelity.componentRecovery.score * 100).toFixed(1)}% (
+                      {result.reconstructionFidelity.componentRecovery.bridged.length}/
+                      {result.reconstructionFidelity.componentRecovery.expected.length} found
+                      {result.reconstructionFidelity.componentRecovery.missingEntirely.length > 0 &&
+                        `, missing: ${result.reconstructionFidelity.componentRecovery.missingEntirely.join(", ")}`}
+                      )
                     </li>
+                    <li>
+                      Surface-feature recovery: {(result.reconstructionFidelity.surfaceFeatureRecovery.score * 100).toFixed(1)}% (
+                      {result.reconstructionFidelity.surfaceFeatureRecovery.appliedAsGeometry.length}/
+                      {result.reconstructionFidelity.surfaceFeatureRecovery.expected.length} applied as geometry
+                      {result.reconstructionFidelity.surfaceFeatureRecovery.missingEntirely.length > 0 &&
+                        `, missing: ${result.reconstructionFidelity.surfaceFeatureRecovery.missingEntirely.join(", ")}`}
+                      )
+                    </li>
+                    <li>Multi-view consistency: {(result.reconstructionFidelity.multiViewConsistency.score * 100).toFixed(1)}%</li>
                   </ul>
                 </div>
               )}

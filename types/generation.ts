@@ -119,20 +119,30 @@ export interface AxisFusionDiagnostic {
  * axis's mask fuses both opposing views when both are available (see
  * AxisFusionDiagnostic); the vertices/indices are large and live only in
  * the on-disk `meshPath` record. */
-/** Phase 9: a voxel island (typically a shoulder strap or top handle) that
- * carve_hull.py's `reconstruct_components.bridge_islands` found disconnected
- * from the main carved body and either bridged in (a short voxel corridor,
- * the same repair family as diagonalAmbiguitiesResolved) or left
- * disconnected because the gap was too large to attribute with confidence.
- * `label` is inferred purely from 3D position/size/symmetry -- no image
- * classification is involved in the label itself. */
+/** Phase 9/10: a component of the reconstructed product -- either a voxel
+ * island (shoulder strap/handle, bridged into the main body the same way
+ * carve_hull.py bridges a diagonal-only voxel touch) or a Phase 10 surface
+ * feature (zipper line/panel seam, applied as a shallow displacement to the
+ * already-carved surface). Both kinds are normalized to this one schema so
+ * the UI and fidelity scoring don't need to special-case which pipeline
+ * stage produced a given component. `sourceViews` is empty for a voxel-
+ * bridged component (that evidence is 3D occupancy, not attributable to one
+ * photo) and non-empty for a surface feature (which photo(s) it came from). */
 export interface StructuralComponent {
-  label: "leftStrap" | "rightStrap" | "handle" | "unclassified-protrusion";
-  voxelCount: number;
-  bridged: boolean;
-  gapVoxels: number | null;
+  label: "leftStrap" | "rightStrap" | "handle" | "unclassified-protrusion" | "zipper" | "seam" | "panel-boundary";
+  type: string;
+  voxelCount?: number;
+  estimatedDimensions: { width: number; height: number; depth: number };
+  attachmentPoints: number[][];
+  /** 0-1. For a voxel-bridged component: derived from how small the gap to
+   * the main body was. For a surface feature: the detector's own confidence. */
+  confidence: number;
+  sourceViews: string[];
+  geometricRepresentation: "voxel-bridge" | "surface-displacement" | "appearance-only" | "unresolved";
+  bridged: boolean | null;
+  gapVoxels?: number | null;
   bridgeVoxelsAdded?: number;
-  reason?: string;
+  reason?: string | null;
 }
 
 export interface HullMeshSummary {
@@ -152,22 +162,40 @@ export interface HullMeshSummary {
   /** Path relative to generated-products/ for the full mesh JSON (vertices + indices). */
   meshPath: string;
   fusion?: Record<string, AxisFusionDiagnostic>;
-  /** Phase 9: structural components (straps/handle) found as disconnected
-   * voxel islands and bridged into the main body, or reported as an
-   * unresolved reconstruction uncertainty when the gap was too large. */
+  /** Phase 9/10: structural components (straps/handle) and surface features
+   * (zipper/seams), unified -- see StructuralComponent. */
   components: StructuralComponent[];
+  /** Phase 10: surface features actually applied as a mesh displacement
+   * (a subset of `components` where geometricRepresentation is
+   * "surface-displacement"), with the displacement stats for that mesh. */
+  surfaceFeaturesApplied: {
+    type: string;
+    classification: string | null;
+    confidence: number;
+    sourceViews: string[];
+    verticesDisplaced: number;
+    maxDisplacement: number;
+    maxDisplacementBound: number;
+  }[];
 }
 
-/** Phase 9 (lib/product-generation/reconstruction/reconstruction_fidelity.py):
+/** Phase 9/10 (lib/product-generation/reconstruction/reconstruction_fidelity.py):
  * a SEPARATE score from mesh validity -- validity says the geometry is
  * well-formed; this says whether it looks like the photographed product.
  * Every sub-score is a real, measurable comparison this pipeline already
  * has the data for (see that script's own docstring for the exact
  * definitions); none of them is an assumed or invented number. A low
  * compositeScore does NOT mean the mesh is invalid, and a high one never
- * substitutes for the meshValidation gate. */
+ * substitutes for the meshValidation gate.
+ *
+ * Phase 10 reweighted this: silhouette/proportion are near-tautological
+ * (the hull is carved FROM the same silhouettes they're compared against),
+ * so weight shifted onto componentRecovery and surfaceFeatureRecovery --
+ * the two terms that actually distinguish a specific product from a
+ * generic blob of the same proportions. depthShape is folded into
+ * proportionFidelity as a sub-detail rather than a separate top-level score. */
 export interface ReconstructionFidelity {
-  weights: { silhouette: number; proportion: number; consistency: number; components: number; depthShape: number };
+  weights: { silhouette: number; proportion: number; componentRecovery: number; surfaceFeatureRecovery: number; consistency: number };
   silhouetteFidelity: {
     perView: Record<string, { axis: string; iou: number; matchedTransform: string }>;
     meanIoU: number;
@@ -179,6 +207,26 @@ export interface ReconstructionFidelity {
     globalScore: number;
     heightBands: { band: [number, number]; widthDepthRatio: number }[];
     taperVariation: number;
+    depthShape: {
+      bands?: { band: [number, number]; meshDepthFraction: number; photoDepthFraction: number }[];
+      score: number | null;
+      reason?: string;
+    };
+    score: number;
+  };
+  componentRecovery: {
+    expected: string[];
+    bridged: string[];
+    confidenceByComponent: Record<string, number>;
+    unresolved: { label?: string; reason?: string }[];
+    missingEntirely: string[];
+    score: number;
+  };
+  surfaceFeatureRecovery: {
+    expected: string[];
+    appliedAsGeometry: string[];
+    detectedButNotApplied: string[];
+    missingEntirely: string[];
     score: number;
   };
   multiViewConsistency: {
@@ -187,18 +235,6 @@ export interface ReconstructionFidelity {
     topRatioVsDerivedRatioDelta: number;
     bottomRatioVsDerivedRatioDelta: number;
     score: number;
-  };
-  componentFidelity: {
-    expected: string[];
-    bridged: string[];
-    unresolved: { label?: string; reason?: string }[];
-    missingEntirely: string[];
-    score: number;
-  };
-  depthShapeFidelity: {
-    bands?: { band: [number, number]; meshDepthFraction: number; photoDepthFraction: number }[];
-    score: number | null;
-    reason?: string;
   };
   /** 0-100. Composite of the five weighted sub-scores above. */
   compositeScore: number;

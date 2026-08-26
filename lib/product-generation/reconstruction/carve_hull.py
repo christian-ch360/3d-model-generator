@@ -101,9 +101,13 @@ from visual_hull import (  # noqa: E402
     validate_visual_hull_descriptor,
 )
 from reconstruct_components import (  # noqa: E402
+    apply_surface_displacement,
     bridge_islands,
     classify_components,
+    correlate_surface_features,
+    summarize_surface_features,
 )
+from extract_surface_features import GEOMETRY_CONFIDENCE_THRESHOLD  # noqa: E402
 
 Voxel = tuple[int, int, int]
 
@@ -218,7 +222,11 @@ def _validate_with_extended_resolution(descriptor: dict[str, Any]) -> None:
         raise ValueError("; ".join(errors))
 
 
-def carve(descriptor: dict[str, Any]) -> dict[str, Any]:
+def carve(
+    descriptor: dict[str, Any],
+    surface_features_by_slot: dict[str, dict[str, Any]] | None = None,
+    silhouette_bbox_by_slot: dict[str, dict[str, float]] | None = None,
+) -> dict[str, Any]:
     _validate_with_extended_resolution(descriptor)
 
     occupied, low, step, resolution = compute_occupancy(descriptor)
@@ -234,6 +242,23 @@ def carve(descriptor: dict[str, Any]) -> dict[str, Any]:
     labeled_components = classify_components(component_reports, low, high, step)
 
     vertices, indices = _boundary_surface(occupied, low, step, resolution)
+
+    # Phase 10: surface features (zipper lines, panel seams) detected per
+    # photo -- correlated across views, then applied as a shallow
+    # displacement to the ALREADY-MESHED surface (needs real vertices/
+    # normals, unlike the voxel-level component bridging above). Optional:
+    # a descriptor-only caller (e.g. the resolution-experiment script, or
+    # any test that doesn't have photo-derived features) gets exactly
+    # Phase 9's behavior.
+    surface_reports: list[dict[str, Any]] = []
+    surface_components: list[dict[str, Any]] = []
+    if surface_features_by_slot and silhouette_bbox_by_slot:
+        correlated = correlate_surface_features(
+            surface_features_by_slot, silhouette_bbox_by_slot, GEOMETRY_CONFIDENCE_THRESHOLD
+        )
+        voxel_size = sum((high[k] - low[k]) ** 2 for k in range(3)) ** 0.5 / (resolution * 3**0.5)
+        vertices, surface_reports = apply_surface_displacement(vertices, indices, correlated, low, high, voxel_size)
+        surface_components = summarize_surface_features(correlated, low, high)
 
     views = descriptor["views"]
     covered_axes = {_VIEW_FREE_AXIS[view["axis"]] for view in views}
@@ -266,6 +291,19 @@ def carve(descriptor: dict[str, Any]) -> dict[str, Any]:
                 f"structural component ({component['label']}, {component['voxelCount']} voxels) could not be "
                 f"connected to the main body: {component['reason']}"
             )
+    for report in surface_reports:
+        limitations.append(
+            f"surface feature ({report['classification']}, confidence {report['confidence']}, from "
+            f"{'+'.join(report['sourceViews'])}) was applied as a shallow displacement to "
+            f"{report['verticesDisplaced']} surface vertices, max depth {report['maxDisplacement']} "
+            f"(bound {report['maxDisplacementBound']})"
+        )
+    for component in surface_components:
+        if component["geometricRepresentation"] == "appearance-only":
+            limitations.append(
+                f"surface feature ({component['label']}, confidence {component['confidence']}) was detected but "
+                f"{component['reason']}"
+            )
 
     return {
         "vertices": vertices,
@@ -280,7 +318,8 @@ def carve(descriptor: dict[str, Any]) -> dict[str, Any]:
         "unconstrainedAxes": unconstrained,
         "limitations": limitations,
         "diagonalAmbiguitiesResolved": diagonal_ambiguities_resolved,
-        "components": labeled_components,
+        "components": labeled_components + surface_components,
+        "surfaceFeaturesApplied": surface_reports,
     }
 
 
@@ -289,10 +328,29 @@ def main(argv: list[str]) -> int:
     parser.add_argument("descriptor", type=Path, help="JSON file holding the visualHull descriptor")
     parser.add_argument("--out", type=Path, help="write the carved mesh JSON here")
     parser.add_argument("--json", action="store_true", help="print the full result as JSON")
+    parser.add_argument(
+        "--surface-features-dir", type=Path, default=None,
+        help="directory of <slot>.features.json files from extract_surface_features.py, for Phase 10 surface displacement",
+    )
+    parser.add_argument(
+        "--silhouettes-dir", type=Path, default=None,
+        help="directory of <slot>.json silhouette records, for surface-feature view-frame conversion",
+    )
     args = parser.parse_args(argv)
     try:
         descriptor = json.loads(args.descriptor.read_text())
-        result = carve(descriptor)
+        surface_features_by_slot = None
+        silhouette_bbox_by_slot = None
+        if args.surface_features_dir and args.silhouettes_dir:
+            surface_features_by_slot = {}
+            silhouette_bbox_by_slot = {}
+            for slot in ("front", "back", "left", "right", "top", "bottom"):
+                feat_path = args.surface_features_dir / f"{slot}.features.json"
+                sil_path = args.silhouettes_dir / f"{slot}.json"
+                if feat_path.exists() and sil_path.exists():
+                    surface_features_by_slot[slot] = json.loads(feat_path.read_text())
+                    silhouette_bbox_by_slot[slot] = json.loads(sil_path.read_text())["bboxNormalized"]
+        result = carve(descriptor, surface_features_by_slot, silhouette_bbox_by_slot)
     except Exception as exc:  # noqa: BLE001
         print(f"error: {exc}", file=sys.stderr)
         return 2

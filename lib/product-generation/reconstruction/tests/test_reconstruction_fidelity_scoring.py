@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression test for Phase 9's reconstruction-fidelity scoring math
+"""Regression test for Phase 9/10's reconstruction-fidelity scoring math
 (reconstruction_fidelity.py), independent of mesh validity.
 
 Not vendored -- new code. Pure stdlib, no test framework dependency.
@@ -7,20 +7,22 @@ Run directly:
 
     python3 lib/product-generation/reconstruction/tests/test_reconstruction_fidelity_scoring.py
 
-Builds two synthetic cases with fabricated (but internally consistent)
-alignment/silhouette records, bypassing the photo pipeline entirely so this
-test isolates the SCORING math itself:
+Builds synthetic cases with fabricated (but internally consistent)
+alignment/silhouette/component records, bypassing the photo pipeline
+entirely so this test isolates the SCORING math itself.
 
-  1. A cube mesh whose silhouette, in every projected view, exactly matches
-     a synthetic "photo" silhouette record of the same cube -- proportion
-     and silhouette sub-scores should both be high (the mesh IS what the
-     photos show).
-  2. The same cube mesh scored against silhouette records for a very
-     different, much wider and flatter object -- proportion and silhouette
-     sub-scores should both be markedly lower.
-
-This is the check the user asked for explicitly: a perfectly valid mesh
-that doesn't match the photographed proportions must not score high.
+PHASE 10 REWEIGHTING, AND WHY THE TESTS BELOW LOOK THE WAY THEY DO: Phase 9's
+version weighted silhouette+proportion at 45% combined and both are near-
+tautological, so a "perfect" cube with zero detected components/surface
+features used to score high anyway. Phase 10 shifted half the weight onto
+componentRecovery + surfaceFeatureRecovery specifically so THAT can no
+longer happen -- a mesh with no recovered structure now scores around 50,
+not 80+, even with perfect silhouette/proportion match. `full_carve_summary()`
+below supplies a complete, high-confidence set of components/features so the
+"matching" test cases can isolate silhouette/proportion the way Phase 9's
+version did; `test_no_structure_scores_moderate` documents the new, lower
+ceiling for a structure-less mesh explicitly, so a future change to the
+weights breaks this test on purpose, not by accident.
 """
 
 from __future__ import annotations
@@ -84,35 +86,90 @@ def make_alignment(width: float, height: float, depth: float) -> dict:
     }
 
 
-def make_carve_summary() -> dict:
+def empty_carve_summary() -> dict:
     return {"components": []}
 
 
-def test_matching_cube_scores_high():
+def full_carve_summary() -> dict:
+    """A complete, high-confidence set of components/surface features --
+    matches the Step 6 schema exactly (type/estimatedDimensions/
+    attachmentPoints/confidence/sourceViews/geometricRepresentation)."""
+    dims = {"width": 0.1, "height": 0.1, "depth": 0.1}
+    return {
+        "components": [
+            {"label": "leftStrap", "type": "leftStrap", "bridged": True, "confidence": 0.9,
+             "geometricRepresentation": "voxel-bridge", "estimatedDimensions": dims, "attachmentPoints": [], "sourceViews": []},
+            {"label": "rightStrap", "type": "rightStrap", "bridged": True, "confidence": 0.9,
+             "geometricRepresentation": "voxel-bridge", "estimatedDimensions": dims, "attachmentPoints": [], "sourceViews": []},
+            {"label": "handle", "type": "handle", "bridged": True, "confidence": 0.9,
+             "geometricRepresentation": "voxel-bridge", "estimatedDimensions": dims, "attachmentPoints": [], "sourceViews": []},
+            {"label": "zipper", "type": "zipper", "bridged": None, "confidence": 0.9,
+             "geometricRepresentation": "surface-displacement", "estimatedDimensions": dims, "attachmentPoints": [], "sourceViews": ["front"]},
+            {"label": "panel-boundary", "type": "panel-boundary", "bridged": None, "confidence": 0.9,
+             "geometricRepresentation": "surface-displacement", "estimatedDimensions": dims, "attachmentPoints": [], "sourceViews": ["front"]},
+        ]
+    }
+
+
+def test_matching_cube_with_full_structure_scores_high():
     mesh = cube_mesh(1.0, 1.0, 1.0)
     descriptor = make_descriptor(1.0, 1.0, 1.0)
     alignment = make_alignment(2.0, 2.0, 2.0)
     records = {slot: rect_silhouette_record(slot) for slot in ("front", "back", "left", "right", "top", "bottom")}
-    result = compute_fidelity(mesh, descriptor, make_carve_summary(), alignment, records)
+    result = compute_fidelity(mesh, descriptor, full_carve_summary(), alignment, records)
     assert result["silhouetteFidelity"]["meanIoU"] > 0.95, f"expected near-perfect silhouette match: {result}"
     assert result["proportionFidelity"]["score"] > 0.95, f"expected near-perfect proportion match: {result}"
-    assert result["compositeScore"] > 70, f"expected a high composite score for a matching cube: {result}"
-    print(f"  [confirmed] matching cube: silhouette={result['silhouetteFidelity']['meanIoU']:.3f} "
-          f"proportion={result['proportionFidelity']['score']:.3f} composite={result['compositeScore']}")
+    assert result["componentRecovery"]["score"] > 0.85, f"expected near-full component recovery: {result}"
+    assert result["surfaceFeatureRecovery"]["score"] > 0.85, f"expected near-full surface-feature recovery: {result}"
+    assert result["compositeScore"] > 85, f"expected a high composite score when everything matches: {result}"
+    print(f"  [confirmed] matching cube + full structure: composite={result['compositeScore']}")
+
+
+def test_no_structure_scores_moderate_not_high():
+    # Phase 10's whole point: a mesh with PERFECT silhouette/proportion but
+    # ZERO recovered structure must no longer score in the 80s the way
+    # Phase 9's weighting allowed -- componentRecovery and
+    # surfaceFeatureRecovery are 50% of the composite combined.
+    mesh = cube_mesh(1.0, 1.0, 1.0)
+    descriptor = make_descriptor(1.0, 1.0, 1.0)
+    alignment = make_alignment(2.0, 2.0, 2.0)
+    records = {slot: rect_silhouette_record(slot) for slot in ("front", "back", "left", "right", "top", "bottom")}
+    result = compute_fidelity(mesh, descriptor, empty_carve_summary(), alignment, records)
+    assert result["componentRecovery"]["score"] == 0.0
+    assert result["surfaceFeatureRecovery"]["score"] == 0.0
+    assert result["compositeScore"] < 65, (
+        f"a mesh with perfect silhouette/proportion but no recovered structure must not score high: {result}"
+    )
+    full = compute_fidelity(mesh, descriptor, full_carve_summary(), alignment, records)
+    assert full["compositeScore"] - result["compositeScore"] > 30, (
+        f"recovering all structure must raise the score substantially more than silhouette/proportion alone could: "
+        f"no-structure={result['compositeScore']} full-structure={full['compositeScore']}"
+    )
+    print(f"  [confirmed] no structure: composite={result['compositeScore']} "
+          f"(vs full-structure {full['compositeScore']}) -- silhouette/proportion alone can no longer carry the score")
 
 
 def test_wrong_proportions_score_lower():
     # a mesh shaped like a 1:1:1 cube, but the "photographed" object was
-    # actually a wide, flat 4:1:4 slab -- the mesh's own proportions
+    # actually a wide, flat 8:1:8 slab -- the mesh's own proportions
     # obviously do not match the alignment data derived from the photos.
+    # Both cases get full_carve_summary() so only proportion varies.
     mesh = cube_mesh(1.0, 1.0, 1.0)
     descriptor = make_descriptor(1.0, 1.0, 1.0)
     alignment = make_alignment(8.0, 1.0, 8.0)
     records = {slot: rect_silhouette_record(slot) for slot in ("front", "back", "left", "right", "top", "bottom")}
-    result = compute_fidelity(mesh, descriptor, make_carve_summary(), alignment, records)
-    assert result["proportionFidelity"]["score"] < 0.5, f"expected a poor proportion match: {result}"
+    result = compute_fidelity(mesh, descriptor, full_carve_summary(), alignment, records)
+    # depthShape (folded into this score) compares mesh vs. the PHOTO
+    # silhouette's own per-band depth, which this synthetic fixture keeps
+    # a trivial full rectangle regardless of the claimed alignment -- so it
+    # stays a perfect match here and dilutes the global mismatch this test
+    # is actually probing. A real photo set wouldn't decouple the two like
+    # that (both come from the same photos), so 0.7 (not the global-only
+    # score's own ~0.42) is the right bar for this synthetic case.
+    assert result["proportionFidelity"]["score"] < 0.7, f"expected a poor proportion match: {result}"
+    assert result["proportionFidelity"]["globalScore"] < 0.5, f"expected a poor GLOBAL proportion match: {result}"
 
-    matching = compute_fidelity(cube_mesh(1.0, 1.0, 1.0), descriptor, make_carve_summary(), make_alignment(2.0, 2.0, 2.0), records)
+    matching = compute_fidelity(cube_mesh(1.0, 1.0, 1.0), descriptor, full_carve_summary(), make_alignment(2.0, 2.0, 2.0), records)
     assert result["compositeScore"] < matching["compositeScore"], (
         f"a mesh with the wrong proportions must score lower than one that matches: "
         f"wrong={result['compositeScore']} matching={matching['compositeScore']}"
@@ -126,31 +183,22 @@ def test_missing_components_reduce_score():
     descriptor = make_descriptor(1.0, 1.0, 1.0)
     alignment = make_alignment(2.0, 2.0, 2.0)
     records = {slot: rect_silhouette_record(slot) for slot in ("front", "back", "left", "right", "top", "bottom")}
-    no_components = compute_fidelity(mesh, descriptor, {"components": []}, alignment, records)
-    all_components = compute_fidelity(
-        mesh,
-        descriptor,
-        {"components": [
-            {"label": "leftStrap", "bridged": True},
-            {"label": "rightStrap", "bridged": True},
-            {"label": "handle", "bridged": True},
-        ]},
-        alignment,
-        records,
-    )
-    assert no_components["componentFidelity"]["score"] == 0.0
-    assert all_components["componentFidelity"]["score"] == 1.0
+    no_components = compute_fidelity(mesh, descriptor, empty_carve_summary(), alignment, records)
+    all_components = compute_fidelity(mesh, descriptor, full_carve_summary(), alignment, records)
+    assert no_components["componentRecovery"]["score"] == 0.0
+    assert all_components["componentRecovery"]["score"] > 0.85
     assert all_components["compositeScore"] > no_components["compositeScore"], (
         f"finding all structural components must score higher than finding none: "
         f"none={no_components['compositeScore']} all={all_components['compositeScore']}"
     )
-    print(f"  [confirmed] component fidelity: 0 found -> {no_components['componentFidelity']['score']}, "
-          f"3 found -> {all_components['componentFidelity']['score']}, composite scores differ accordingly")
+    print(f"  [confirmed] component recovery: 0 found -> {no_components['componentRecovery']['score']}, "
+          f"3 found -> {all_components['componentRecovery']['score']}, composite scores differ accordingly")
 
 
 def main() -> int:
     try:
-        test_matching_cube_scores_high()
+        test_matching_cube_with_full_structure_scores_high()
+        test_no_structure_scores_moderate_not_high()
         test_wrong_proportions_score_lower()
         test_missing_components_reduce_score()
         print("PASS: reconstruction fidelity scoring test")

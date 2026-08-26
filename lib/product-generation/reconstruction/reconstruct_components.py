@@ -45,7 +45,16 @@ uncertainty, never silently dropped or silently connected.
 from __future__ import annotations
 
 import math
+import sys
+from pathlib import Path
 from typing import Any
+
+_VENDOR_STAGE3 = Path(__file__).resolve().parent.parent / "img2threejs-vendor" / "forge" / "stage3_build"
+sys.path.insert(0, str(_VENDOR_STAGE3))
+from visual_hull import _VIEW_AXES, _VIEW_FREE_AXIS  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from validate_mesh import compute_vertex_normals  # noqa: E402
 
 Voxel = tuple[int, int, int]
 
@@ -177,6 +186,7 @@ def bridge_islands(
         report["bridged"] = True
         report["gapVoxels"] = round(gap_dist, 3)
         report["bridgeVoxelsAdded"] = added
+        report["attachmentPointVoxel"] = list(body_v)
         reports.append(report)
 
     return bridged_occupied, reports
@@ -229,6 +239,30 @@ def classify_components(
             # data -- but it is reported as unclassified, not asserted, if
             # no mirror partner was found.
             item["label"] = "handle" if item["bboxMax"][1] >= 0.6 * (high[1] - low[1]) - low[1] else "unclassified-protrusion"
+
+    # Step 6 unified component schema: type/estimatedDimensions/
+    # attachmentPoints/confidence/sourceViews/geometricRepresentation --
+    # the same fields Phase 10's surface features are normalized to, so
+    # carve_hull.py can report one consistent `components` list regardless
+    # of whether a component came from voxel bridging or surface detection.
+    for item in labeled:
+        bbox_min, bbox_max = item["bboxMin"], item["bboxMax"]
+        item["type"] = item["label"]
+        item["estimatedDimensions"] = {
+            "width": round((bbox_max[0] - bbox_min[0]) * step[0], 5),
+            "height": round((bbox_max[1] - bbox_min[1]) * step[1], 5),
+            "depth": round((bbox_max[2] - bbox_min[2]) * step[2], 5),
+        }
+        attachment = item.get("attachmentPointVoxel")
+        item["attachmentPoints"] = [list(_world_of(tuple(attachment), low, step))] if attachment else []
+        # a bridged component is only as confident as the photographic
+        # evidence for the bridge itself -- a small gap is strong evidence
+        # (the island and body are almost certainly the same photographed
+        # feature), a gap near the threshold is weaker.
+        gap = item.get("gapVoxels")
+        item["confidence"] = round(max(0.3, 1.0 - (gap / MAX_BRIDGE_GAP_VOXELS)), 4) if item["bridged"] and gap is not None else 0.0
+        item["sourceViews"] = []  # voxel-level evidence, not attributable to one photo
+        item["geometricRepresentation"] = "voxel-bridge" if item["bridged"] else "unresolved"
 
     return labeled
 
@@ -283,3 +317,282 @@ def cross_check_against_candidates(
             "viewsMatched": matches,
             "confidence": round(len(matches) / len(checked_slots), 3) if checked_slots else 0.0,
         }
+
+
+# ---------------------------------------------------------------------------
+# Phase 10: surface features (zipper lines, panel/flap seams) detected by
+# extract_surface_features.py, correlated across views and applied as a
+# shallow displacement to the existing hull surface -- not new volumetric
+# geometry, per the "modify/refine the visual-hull body" instruction.
+# ---------------------------------------------------------------------------
+
+_SLOT_AXIS = {"front": "front", "back": "front", "left": "side", "right": "side", "top": "top", "bottom": "top"}
+
+# The carved mesh has no explicit front/back z-sign recorded anywhere --
+# the carve ANDs the fused front+back mask against the "front" axis
+# symmetrically (z is that axis's UNCONSTRAINED direction), so this
+# pipeline has never needed to know which physical half of z a photo's
+# camera was actually on. Placing a SINGLE-VIEW feature (a zipper only
+# visible in the front photo) onto the correct half of the mesh requires
+# resolving that ambiguity from other evidence: the "side" axis's own
+# column maps directly to z (_VIEW_AXES["side"] = (2, False, ...), no
+# flip), and its primary view is LEFT -- so whichever content appears at
+# HIGHER column (u) in left.png is at HIGHER z. Inspecting left.png
+# directly: the front panel (zipper, snake-skin texture) occupies the
+# right/majority of that frame, i.e. higher u -- so FRONT is the HIGH-z
+# half, BACK the LOW-z half. left/right, top/bottom are set by the same
+# reasoning pattern (primary view's own column/row orientation) but were
+# not independently confirmed against a photo the way front/back was,
+# since this iteration has no accepted single-view feature on those axes
+# to test against -- flagged as an assumption to verify, not a measurement.
+_PRIMARY_SLOT_SIDE = {"front": 1, "back": -1, "left": -1, "right": 1, "top": -1, "bottom": 1}
+
+MIN_MULTI_VIEW_BONUS = 0.15  # confidence bump when two views agree on a seam's position
+SEAM_AGREEMENT_TOLERANCE = 0.08  # normalized object-frame height difference still counted as "the same seam"
+
+# Displacement band half-width, in the source view's object-cropped [0,1]
+# frame -- how far from the detected curve a vertex can still be pulled in,
+# tapered (smoothstep) to zero at the edge of the band.
+DISPLACEMENT_BAND_HALF_WIDTH = 0.02
+
+# Bound on displacement depth, as a fraction of the local voxel size (same
+# "derive the threshold from the pipeline's own scale" reasoning as
+# validate_mesh.py's EPSILON_VOXEL_FRACTION) -- deep enough to read as a
+# visible groove, shallow enough that a triangle can never fold through a
+# neighbor or self-intersect.
+MAX_DISPLACEMENT_VOXEL_FRACTION = 0.6
+
+
+def _bbox_normalized_to_cropped(points: list[list[float]], bbox_normalized: dict[str, float]) -> list[tuple[float, float]]:
+    x0, y0 = bbox_normalized["x"], bbox_normalized["y"]
+    w, h = bbox_normalized["width"], bbox_normalized["height"]
+    out = []
+    for u, v in points:
+        cu = (u - x0) / w if w else u
+        cv = (v - y0) / h if h else v
+        out.append((cu, cv))
+    return out
+
+
+def correlate_surface_features(
+    features_by_slot: dict[str, dict[str, Any]],
+    silhouette_bbox_by_slot: dict[str, dict[str, float]],
+    geometry_threshold: float,
+) -> list[dict[str, Any]]:
+    """Combines extract_surface_features.py's per-view output into a list
+    of world-frame-ready features: horizontal curves from a primary+
+    secondary pair (front+back, left+right, top+bottom) that agree on
+    height are merged into one higher-confidence feature; everything else
+    passes through at its own single-view confidence. Nothing here
+    fabricates a feature that isn't in at least one view's own detector
+    output."""
+    horizontal_by_axis: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    out: list[dict[str, Any]] = []
+
+    for slot, record in features_by_slot.items():
+        axis = _SLOT_AXIS.get(slot)
+        bbox = silhouette_bbox_by_slot.get(slot)
+        if axis is None or bbox is None:
+            continue
+        for feature in record.get("features", []):
+            cropped_points = _bbox_normalized_to_cropped(feature["points"], bbox)
+            if feature["type"] == "horizontal-curve":
+                horizontal_by_axis.setdefault(axis, []).append((slot, {**feature, "croppedPoints": cropped_points}))
+            else:
+                out.append(
+                    {
+                        **feature,
+                        "axis": axis,
+                        "sourceSlot": slot,
+                        "sourceViews": [slot],
+                        "croppedPoints": cropped_points,
+                        "zSign": _PRIMARY_SLOT_SIDE[slot],
+                    }
+                )
+
+    for axis, entries in horizontal_by_axis.items():
+        used: set[int] = set()
+        for i, (slot_a, feat_a) in enumerate(entries):
+            if i in used:
+                continue
+            mean_v_a = sum(p[1] for p in feat_a["croppedPoints"]) / len(feat_a["croppedPoints"])
+            merged = False
+            for j in range(i + 1, len(entries)):
+                if j in used:
+                    continue
+                slot_b, feat_b = entries[j]
+                if _PRIMARY_SLOT_SIDE[slot_a] == _PRIMARY_SLOT_SIDE[slot_b]:
+                    continue  # same physical side -- can't corroborate each other
+                mean_v_b = sum(p[1] for p in feat_b["croppedPoints"]) / len(feat_b["croppedPoints"])
+                if abs(mean_v_a - mean_v_b) <= SEAM_AGREEMENT_TOLERANCE:
+                    confidence = min(1.0, max(feat_a["confidence"], feat_b["confidence"]) + MIN_MULTI_VIEW_BONUS)
+                    out.append(
+                        {
+                            **feat_a,
+                            "axis": axis,
+                            "sourceSlot": slot_a,
+                            "sourceViews": [slot_a, slot_b],
+                            "confidence": round(confidence, 4),
+                            "geometryEligible": confidence >= geometry_threshold,
+                            "zSign": _PRIMARY_SLOT_SIDE[slot_a],
+                        }
+                    )
+                    used.add(i)
+                    used.add(j)
+                    merged = True
+                    break
+            if not merged:
+                out.append(
+                    {
+                        **feat_a,
+                        "axis": axis,
+                        "sourceSlot": slot_a,
+                        "sourceViews": [slot_a],
+                        "zSign": _PRIMARY_SLOT_SIDE[slot_a],
+                    }
+                )
+
+    return out
+
+
+def _point_to_segment_distance(p: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+    ax, ay = a
+    bx, by = b
+    px, py = p
+    dx, dy = bx - ax, by - ay
+    length2 = dx * dx + dy * dy
+    if length2 <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / length2))
+    cx, cy = ax + t * dx, ay + t * dy
+    return math.hypot(px - cx, py - cy)
+
+
+def _point_to_polyline_distance(p: tuple[float, float], polyline: list[tuple[float, float]]) -> float:
+    if len(polyline) == 1:
+        return math.hypot(p[0] - polyline[0][0], p[1] - polyline[0][1])
+    return min(_point_to_segment_distance(p, polyline[i], polyline[i + 1]) for i in range(len(polyline) - 1))
+
+
+def _smoothstep(t: float) -> float:
+    t = max(0.0, min(1.0, t))
+    return t * t * (3 - 2 * t)
+
+
+def apply_surface_displacement(
+    vertices: list[list[float]],
+    indices: list[int],
+    features: list[dict[str, Any]],
+    low: list[float],
+    high: list[float],
+    voxel_size: float,
+) -> tuple[list[list[float]], list[dict[str, Any]]]:
+    """Displaces surface vertices near an accepted feature's curve inward
+    along their own local normal, tapered to zero at the band edge --
+    never new topology, never a hard crease, bounded to a small fraction of
+    one voxel so a triangle can't fold through a neighbor. Runs AFTER
+    _boundary_surface (needs real surface vertices/normals, unlike Phase
+    9's voxel-level component bridging), and the caller re-runs the
+    existing repair/validate/smooth chain unchanged afterward."""
+    accepted = [f for f in features if f.get("geometryEligible")]
+    if not accepted:
+        return vertices, []
+
+    normals = compute_vertex_normals(vertices, indices)
+    max_displacement = MAX_DISPLACEMENT_VOXEL_FRACTION * voxel_size
+    displaced = [list(v) for v in vertices]
+    reports: list[dict[str, Any]] = []
+
+    for feature in accepted:
+        axis = feature["axis"]
+        column_axis, column_flip, row_axis, row_flip = _VIEW_AXES[axis]
+        free_axis = _VIEW_FREE_AXIS[axis]
+        mid_free = (low[free_axis] + high[free_axis]) / 2.0
+        z_sign = feature["zSign"]
+        span_col = high[column_axis] - low[column_axis]
+        span_row = high[row_axis] - low[row_axis]
+        polyline = feature["croppedPoints"]
+        applied_count = 0
+        max_seen_displacement = 0.0
+
+        for i, v in enumerate(vertices):
+            # zSign=-1 selects the LOW half of the free axis, +1 the HIGH half.
+            on_side = z_sign * (v[free_axis] - mid_free) >= 0
+            if not on_side:
+                continue
+            u = (v[column_axis] - low[column_axis]) / span_col if span_col else 0.5
+            if column_flip:
+                u = 1.0 - u
+            r = (v[row_axis] - low[row_axis]) / span_row if span_row else 0.5
+            if row_flip:
+                r = 1.0 - r
+            dist = _point_to_polyline_distance((u, r), polyline)
+            if dist > DISPLACEMENT_BAND_HALF_WIDTH:
+                continue
+            falloff = _smoothstep(1.0 - dist / DISPLACEMENT_BAND_HALF_WIDTH)
+            depth = max_displacement * feature["confidence"] * falloff
+            nx, ny, nz = normals[i]
+            displaced[i][0] -= nx * depth
+            displaced[i][1] -= ny * depth
+            displaced[i][2] -= nz * depth
+            applied_count += 1
+            max_seen_displacement = max(max_seen_displacement, depth)
+
+        reports.append(
+            {
+                "type": feature["type"],
+                "classification": feature.get("classification"),
+                "confidence": feature["confidence"],
+                "sourceViews": feature["sourceViews"],
+                "verticesDisplaced": applied_count,
+                "maxDisplacement": round(max_seen_displacement, 6),
+                "maxDisplacementBound": round(max_displacement, 6),
+            }
+        )
+
+    return displaced, reports
+
+
+def summarize_surface_features(
+    features: list[dict[str, Any]], low: list[float], high: list[float]
+) -> list[dict[str, Any]]:
+    """Normalizes EVERY correlated surface feature -- both the ones that
+    cleared GEOMETRY_CONFIDENCE_THRESHOLD and got displaced, and the ones
+    that didn't -- into the same Step 6 component schema `classify_components`
+    already produces for bridged voxel islands, so carve_hull.py can report
+    one consistent `components` list. A feature below the geometry bar is
+    still reported here (geometricRepresentation: "appearance-only"), never
+    silently dropped -- "if a deterministic technique cannot reliably infer
+    a feature, mark it uncertain and leave it unchanged" applies to
+    REPORTING it as much as to not deforming the mesh for it."""
+    out: list[dict[str, Any]] = []
+    for feature in features:
+        axis = feature["axis"]
+        column_axis, _column_flip, row_axis, _row_flip = _VIEW_AXES[axis]
+        free_axis = _VIEW_FREE_AXIS[axis]
+        pts = feature["croppedPoints"]
+        us = [p[0] for p in pts]
+        vs = [p[1] for p in pts]
+        width = (max(us) - min(us)) * (high[column_axis] - low[column_axis]) if len(pts) > 1 else 0.0
+        height = (max(vs) - min(vs)) * (high[row_axis] - low[row_axis]) if len(pts) > 1 else 0.0
+        dims = {"width": 0.0, "height": 0.0, "depth": 0.0}
+        dims_by_axis = {column_axis: round(width, 5), row_axis: round(height, 5), free_axis: 0.0}
+        for axis_index, key in enumerate(("width", "height", "depth")):
+            dims[key] = dims_by_axis.get(axis_index, 0.0)
+        out.append(
+            {
+                "label": feature.get("classification", feature["type"]),
+                "type": feature.get("classification", feature["type"]),
+                "estimatedDimensions": dims,
+                "attachmentPoints": [],
+                "confidence": feature["confidence"],
+                "sourceViews": feature["sourceViews"],
+                "geometricRepresentation": "surface-displacement" if feature.get("geometryEligible") else "appearance-only",
+                "bridged": None,
+                "reason": None if feature.get("geometryEligible") else (
+                    f"confidence {feature['confidence']} below the geometry threshold -- recorded as a visual "
+                    "feature only, not converted to geometry"
+                ),
+            }
+        )
+    return out

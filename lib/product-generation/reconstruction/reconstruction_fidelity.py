@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 9: a reconstruction-fidelity score, separate from and never a
+"""Phase 9/10: a reconstruction-fidelity score, separate from and never a
 substitute for mesh validity. Mesh validity (watertight, no self-
 intersection) says the geometry is well-formed; this says whether it looks
 like the photographed product. Every component below is a real, measurable
@@ -8,14 +8,24 @@ invented or assumed number.
 
 Not vendored -- new code.
 
-  Silhouette fidelity       25%  -- mean IoU, mesh projection vs. photo (render_projection.py)
-  Proportion fidelity       20%  -- global width:height:depth vs. alignment.json's derived ratios,
-                                    PLUS per-height-band width:depth (not just one global number)
-  Multi-view consistency    20%  -- reuses alignment.json's own consistency deltas
-  Major component fidelity  20%  -- fraction of expected structural components (straps, handle)
-                                    that carve_hull.py successfully bridged to the main body
-  Depth/shape fidelity      15%  -- per-height-band depth (z-extent) vs. the photographed
-                                    left/right silhouette's own width at the matching row band
+PHASE 10 REWEIGHTING: Phase 9's version weighted silhouette+proportion at
+45% combined, and both are near-tautological -- the hull is carved FROM the
+same silhouettes it's later compared against, so a high score there mostly
+confirms the carve ran, not that the reconstruction resembles the specific
+photographed product. Weight is shifted onto the two terms that actually
+distinguish "this backpack" from "a generic backpack-shaped blob":
+component recovery and surface-feature recovery.
+
+  Silhouette fidelity        15%  -- mean IoU, mesh projection vs. photo (render_projection.py)
+  Proportion fidelity        20%  -- global width:height:depth vs. alignment.json's derived ratios,
+                                     PLUS per-height-band width:depth AND depth/z per band vs. the
+                                     photographed left/right silhouette (not one global number)
+  Component recovery         25%  -- structural components (straps/handle) actually bridged,
+                                     weighted by each one's own confidence, not a bare boolean
+  Surface-feature recovery   25%  -- Phase 10: expected high-confidence surface features
+                                     (zipper, panel/flap seam) actually detected AND converted
+                                     to geometry, weighted by confidence
+  Multi-view consistency     15%  -- reuses alignment.json's own consistency deltas
 """
 
 from __future__ import annotations
@@ -35,13 +45,14 @@ from render_projection import render_and_compare  # noqa: E402
 
 HEIGHT_BANDS: tuple[tuple[float, float], ...] = ((0.0, 1 / 3), (1 / 3, 2 / 3), (2 / 3, 1.0))
 EXPECTED_COMPONENTS = {"leftStrap", "rightStrap", "handle"}
+EXPECTED_SURFACE_FEATURES = {"zipper", "panel-boundary"}
 
 WEIGHTS = {
-    "silhouette": 0.25,
+    "silhouette": 0.15,
     "proportion": 0.20,
-    "consistency": 0.20,
-    "components": 0.20,
-    "depthShape": 0.15,
+    "componentRecovery": 0.25,
+    "surfaceFeatureRecovery": 0.25,
+    "consistency": 0.15,
 }
 
 
@@ -90,7 +101,14 @@ def _mesh_extent_for_band(
     return (max(values) - min(values)) / span if span else None
 
 
-def score_proportion(mesh: dict[str, Any], alignment: dict[str, Any]) -> dict[str, Any]:
+def score_proportion(mesh: dict[str, Any], alignment: dict[str, Any], depth_shape: dict[str, Any]) -> dict[str, Any]:
+    """Global width:height:depth PLUS per-height-band width:depth taper --
+    the user's explicit instruction not to rely on one global number. The
+    depth/shape check (mesh depth per band vs. the photographed left/right
+    silhouette's own depth per band) is folded in here as a sub-detail
+    rather than kept as a separate top-level score, since both measure the
+    same underlying thing -- whether the body's real proportions, not just
+    its overall bbox, were preserved."""
     vertices = mesh["vertices"]
     lo, hi = _mesh_bbox(vertices)
     mesh_dims = {"width": hi[0] - lo[0], "height": hi[1] - lo[1], "depth": hi[2] - lo[2]}
@@ -117,13 +135,16 @@ def score_proportion(mesh: dict[str, Any], alignment: dict[str, Any]) -> dict[st
         band_reports.append({"band": [round(band_lo, 3), round(band_hi, 3)], "widthDepthRatio": round(band_ratio, 4)})
 
     taper_variation = round(sum(band_deltas) / len(band_deltas), 4) if band_deltas else 0.0
+    depth_shape_score = depth_shape.get("score")
+    combined_score = 0.6 * global_score + 0.4 * depth_shape_score if depth_shape_score is not None else global_score
     return {
         "meshDimsNormalized": {k: round(v, 4) for k, v in mesh_norm.items()},
         "expectedDimsNormalized": {k: round(v, 4) for k, v in expected_norm.items()},
         "globalScore": round(global_score, 4),
         "heightBands": band_reports,
         "taperVariation": taper_variation,
-        "score": round(global_score, 4),
+        "depthShape": depth_shape,
+        "score": round(combined_score, 4),
     }
 
 
@@ -149,21 +170,61 @@ def score_consistency(alignment: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def score_components(carve_summary: dict[str, Any]) -> dict[str, Any]:
-    components = carve_summary.get("components", [])
-    labels_found = {c["label"] for c in components if c.get("bridged")}
-    labels_unresolved = [c for c in components if not c.get("bridged")]
-    # a component this pipeline has no evidence for at all (never carved as
-    # even a disconnected fragment) is reported as absent, not penalized as
-    # a "failure" distinct from one that was found but couldn't be bridged --
-    # both reduce the score, but for different, separately-reported reasons.
-    expected_found = len(EXPECTED_COMPONENTS & labels_found)
-    score = expected_found / len(EXPECTED_COMPONENTS)
+def score_component_recovery(carve_summary: dict[str, Any]) -> dict[str, Any]:
+    """Fraction of the expected structural components (straps, handle) that
+    were bridged into the main body, weighted by each one's own confidence
+    -- a component bridged across a hair's-width gap counts for more than
+    one bridged at the edge of the gap threshold, not a bare yes/no."""
+    components = [c for c in carve_summary.get("components", []) if c.get("geometricRepresentation") == "voxel-bridge"]
+    bridged_by_label: dict[str, float] = {}
+    for c in components:
+        bridged_by_label[c["label"]] = max(bridged_by_label.get(c["label"], 0.0), c.get("confidence", 1.0 if c.get("bridged") else 0.0))
+    unresolved = [c for c in carve_summary.get("components", []) if c.get("geometricRepresentation") == "unresolved"]
+
+    weighted_sum = sum(bridged_by_label.get(label, 0.0) for label in EXPECTED_COMPONENTS)
+    score = weighted_sum / len(EXPECTED_COMPONENTS)
+    labels_found = set(bridged_by_label)
     return {
         "expected": sorted(EXPECTED_COMPONENTS),
-        "bridged": sorted(labels_found),
-        "unresolved": [{"label": c.get("label"), "reason": c.get("reason")} for c in labels_unresolved],
-        "missingEntirely": sorted(EXPECTED_COMPONENTS - labels_found - {c.get("label") for c in labels_unresolved}),
+        "bridged": sorted(labels_found & EXPECTED_COMPONENTS),
+        "confidenceByComponent": {k: round(v, 4) for k, v in bridged_by_label.items()},
+        "unresolved": [{"label": c.get("label"), "reason": c.get("reason")} for c in unresolved],
+        "missingEntirely": sorted(EXPECTED_COMPONENTS - labels_found - {c.get("label") for c in unresolved}),
+        "score": round(score, 4),
+    }
+
+
+def score_surface_feature_recovery(carve_summary: dict[str, Any]) -> dict[str, Any]:
+    """Fraction of the expected high-confidence surface features (zipper,
+    flap/pocket panel seam) that extract_surface_features.py detected AND
+    correlate_surface_features/apply_surface_displacement actually converted
+    to geometry, weighted by confidence. A feature detected but left as
+    appearance-only (below the geometry-conversion confidence bar) counts as
+    partial evidence, not full credit -- it was seen, but not confidently
+    enough to become geometry."""
+    components = carve_summary.get("components", [])
+    best_by_type: dict[str, tuple[float, str]] = {}
+    for c in components:
+        rep = c.get("geometricRepresentation")
+        if rep not in ("surface-displacement", "appearance-only"):
+            continue
+        label = c.get("label")
+        confidence = c.get("confidence", 0.0)
+        weighted = confidence if rep == "surface-displacement" else confidence * 0.3
+        if label not in best_by_type or weighted > best_by_type[label][0]:
+            best_by_type[label] = (weighted, rep)
+
+    weighted_sum = sum(best_by_type.get(label, (0.0, None))[0] for label in EXPECTED_SURFACE_FEATURES)
+    score = min(1.0, weighted_sum / len(EXPECTED_SURFACE_FEATURES))
+    applied = [label for label, (_w, rep) in best_by_type.items() if rep == "surface-displacement" and label in EXPECTED_SURFACE_FEATURES]
+    detected_only = [
+        label for label, (_w, rep) in best_by_type.items() if rep == "appearance-only" and label in EXPECTED_SURFACE_FEATURES
+    ]
+    return {
+        "expected": sorted(EXPECTED_SURFACE_FEATURES),
+        "appliedAsGeometry": sorted(applied),
+        "detectedButNotApplied": sorted(detected_only),
+        "missingEntirely": sorted(EXPECTED_SURFACE_FEATURES - set(applied) - set(detected_only)),
         "score": round(score, 4),
     }
 
@@ -206,27 +267,27 @@ def compute_fidelity(
     silhouette_records: dict[str, Any],
 ) -> dict[str, Any]:
     silhouette = render_and_compare(mesh, descriptor["bounds"], silhouette_records)
-    proportion = score_proportion(mesh, alignment)
-    consistency = score_consistency(alignment)
-    components = score_components(carve_summary)
     depth_shape = score_depth_shape(mesh, silhouette_records)
+    proportion = score_proportion(mesh, alignment, depth_shape)
+    consistency = score_consistency(alignment)
+    component_recovery = score_component_recovery(carve_summary)
+    surface_feature_recovery = score_surface_feature_recovery(carve_summary)
 
-    depth_score = depth_shape["score"] if depth_shape["score"] is not None else proportion["score"]
     composite = (
         WEIGHTS["silhouette"] * silhouette["meanIoU"]
         + WEIGHTS["proportion"] * proportion["score"]
+        + WEIGHTS["componentRecovery"] * component_recovery["score"]
+        + WEIGHTS["surfaceFeatureRecovery"] * surface_feature_recovery["score"]
         + WEIGHTS["consistency"] * consistency["score"]
-        + WEIGHTS["components"] * components["score"]
-        + WEIGHTS["depthShape"] * depth_score
     )
 
     return {
         "weights": WEIGHTS,
         "silhouetteFidelity": silhouette,
         "proportionFidelity": proportion,
+        "componentRecovery": component_recovery,
+        "surfaceFeatureRecovery": surface_feature_recovery,
         "multiViewConsistency": consistency,
-        "componentFidelity": components,
-        "depthShapeFidelity": depth_shape,
         "compositeScore": round(composite * 100, 1),
     }
 
@@ -265,12 +326,14 @@ def main(argv: list[str]) -> int:
         print(json.dumps(result, indent=2))
     else:
         print(f"Reconstruction Fidelity: {result['compositeScore']}/100")
-        print(f"  silhouette:   {result['silhouetteFidelity']['meanIoU']:.4f} (weight {WEIGHTS['silhouette']})")
-        print(f"  proportion:   {result['proportionFidelity']['score']:.4f} (weight {WEIGHTS['proportion']})")
-        print(f"  consistency:  {result['multiViewConsistency']['score']:.4f} (weight {WEIGHTS['consistency']})")
-        print(f"  components:   {result['componentFidelity']['score']:.4f} (weight {WEIGHTS['components']})")
-        depth_score = result["depthShapeFidelity"].get("score")
-        print(f"  depth/shape:  {depth_score} (weight {WEIGHTS['depthShape']})")
+        print(f"  silhouette:              {result['silhouetteFidelity']['meanIoU']:.4f} (weight {WEIGHTS['silhouette']})")
+        print(f"  proportions:             {result['proportionFidelity']['score']:.4f} (weight {WEIGHTS['proportion']})")
+        print(f"  component recovery:      {result['componentRecovery']['score']:.4f} (weight {WEIGHTS['componentRecovery']})")
+        print(
+            f"  surface-feature recovery:{result['surfaceFeatureRecovery']['score']:.4f} "
+            f"(weight {WEIGHTS['surfaceFeatureRecovery']})"
+        )
+        print(f"  multi-view consistency:  {result['multiViewConsistency']['score']:.4f} (weight {WEIGHTS['consistency']})")
     return 0
 
 

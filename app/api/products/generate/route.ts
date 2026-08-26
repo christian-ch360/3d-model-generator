@@ -143,6 +143,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
   const silhouetteFailures: string[] = [];
   const silhouetteRecordAbsPaths: Partial<Record<ViewSlot, string>> = {};
   const componentDetectionFailures: string[] = [];
+  const surfaceFeatureFailures: string[] = [];
 
   for (const slot of ALL_VIEW_SLOTS) {
     const entry = provided[slot];
@@ -242,6 +243,32 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       } else {
         componentDetectionFailures.push(
           `${slot}: ${componentsRun.stderr || componentsRun.stdout || "detect_components.py failed"}`
+        );
+      }
+    }
+
+    // Phase 10: detect strong internal image features (zipper lines,
+    // panel/flap seams) this view's silhouette mask cannot see. Same
+    // guard as component detection above -- only runs once Phase 2's own
+    // silhouette record actually exists for this view. A failure here
+    // degrades to "no surface features from this view" rather than
+    // failing the whole request -- carve_hull.py already treats an absent
+    // features file as "nothing to apply" (Phase 9's behavior).
+    if (silhouette) {
+      const featuresPath = path.join(silhouetteDir, `${slot}.features.json`);
+      const featuresRun = runPython(RECON_ROOT, "extract_surface_features.py", [
+        viewPath,
+        "--silhouette",
+        silhouetteRecordAbsPaths[slot]!,
+        "--slot",
+        slot,
+        "--out",
+        featuresPath,
+        "--json",
+      ]);
+      if (featuresRun.status !== 0) {
+        surfaceFeatureFailures.push(
+          `${slot}: ${featuresRun.stderr || featuresRun.stdout || "extract_surface_features.py failed"}`
         );
       }
     }
@@ -384,7 +411,16 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
     // validation, per-view sampling, and the boundary-surface mesher
     // itself -- it only adds the diagonal-voxel-adjacency fix (see its
     // docstring) between computing occupancy and meshing it.
-    const carveRun = runPython(RECON_ROOT, "carve_hull.py", [descriptorPath, "--out", meshPath, "--json"]);
+    const carveRun = runPython(RECON_ROOT, "carve_hull.py", [
+      descriptorPath,
+      "--out",
+      meshPath,
+      "--json",
+      "--surface-features-dir",
+      silhouetteDir,
+      "--silhouettes-dir",
+      silhouetteDir,
+    ]);
     if (carveRun.status === 0) {
       try {
         const mesh = JSON.parse(carveRun.stdout);
@@ -400,6 +436,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
           diagonalAmbiguitiesResolved: mesh.diagonalAmbiguitiesResolved,
           meshPath: path.relative(GENERATED_ROOT, meshPath),
           components: mesh.components ?? [],
+          surfaceFeaturesApplied: mesh.surfaceFeaturesApplied ?? [],
           fusion,
         };
         // Phase 9: carve_hull.py's full summary (including the per-component
