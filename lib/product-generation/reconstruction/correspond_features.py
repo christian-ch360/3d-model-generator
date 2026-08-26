@@ -95,12 +95,24 @@ def correspond_handle(
     # nothing measured it, rather than silently defaulting to "no material".
     material_widths = [h["materialWidthFraction"] for h in supporting.values() if h.get("materialWidthFraction") is not None]
     material_centres = [h["materialCentreFraction"] for h in supporting.values() if h.get("materialCentreFraction") is not None]
+    # Phase 15 (Task 1/2): the handle material's OWN peak height above the
+    # strap tops -- a different physical quantity from heightAboveBodyFraction
+    # above (that one measures the negative-space GAP's own depth before the
+    # object goes solid; this measures the handle's own material thread's
+    # start row). Traced directly against the real photo: the handle-
+    # material thread and the strap threads all start at the SAME row,
+    # meaning this is typically small/near-zero, not the ~16% the gap-depth
+    # figure alone would suggest if mistakenly used for this purpose.
+    material_heights = [
+        h["materialHeightAboveBodyFraction"] for h in supporting.values() if h.get("materialHeightAboveBodyFraction") is not None
+    ]
 
     width_fraction = sum(widths) / len(widths)
     height_fraction = sum(heights) / len(heights)
     centre_fraction = sum(centres) / len(centres)
     material_width_fraction = sum(material_widths) / len(material_widths) if material_widths else None
     material_centre_fraction = sum(material_centres) / len(material_centres) if material_centres else None
+    material_height_fraction = sum(material_heights) / len(material_heights) if material_heights else None
 
     if len(supporting) == 1:
         confidence = SINGLE_VIEW_CONFIDENCE_CAP
@@ -122,6 +134,7 @@ def correspond_handle(
         "centreFraction": round(centre_fraction, 4),
         "materialWidthFraction": round(material_width_fraction, 4) if material_width_fraction is not None else None,
         "materialCentreFraction": round(material_centre_fraction, 4) if material_centre_fraction is not None else None,
+        "materialHeightAboveBodyFraction": round(material_height_fraction, 4) if material_height_fraction is not None else None,
         "confidence": round(confidence, 4),
         "sourceViews": sorted(supporting.keys()),
         "agreement": round(agreement, 4) if agreement is not None else None,
@@ -131,13 +144,28 @@ def correspond_handle(
 
 def correspond_straps(
     strap_by_view: dict[str, list[dict[str, float]]],
+    handle_present_by_view: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
     """Cross-checks front's two strap candidates against back's (and any
     other view's) own independent detections, by position (centre) and
     width agreement -- reports per-side confidence, never assumes
-    "detected in one view" already means "correct"."""
+    "detected in one view" already means "correct".
+
+    Phase 15 (Task 4/5): `handle_present_by_view` -- did THAT SAME view's
+    own independent handle detection succeed? -- is used to WEIGHT each
+    view's own tipHeightAboveBodyFraction contribution, not just average
+    them. A view whose handle detection failed means its thread-tracker
+    likely merged the handle's own diverging leg into what it calls "the
+    strap" before they visually separated (see detect_structural_
+    protrusions.py's docstring); that view's tip-height measurement is
+    real evidence -- it's still used, per Task 5's instruction never to
+    discard low-confidence evidence outright -- but as a SOFT constraint
+    (down-weighted), not equal to a view whose measurement is independently
+    clean. Falls back to an unweighted average when not supplied, so
+    existing callers/tests keep their exact prior behavior."""
     front = strap_by_view.get("front") or []
     back = strap_by_view.get("back") or []
+    handle_present_by_view = handle_present_by_view or {}
     sides: list[dict[str, Any]] = []
     for side_label, front_candidate in zip(("leftStrap", "rightStrap"), sorted(front, key=lambda s: s["centreFraction"])):
         match = None
@@ -153,24 +181,27 @@ def correspond_straps(
             )
             confidence = MULTI_VIEW_CONFIDENCE_CAP if width_spread <= AGREEMENT_TOLERANCE else SINGLE_VIEW_CONFIDENCE_CAP
             source_views = ["front", "back"]
-            tip_heights = [
-                v["tipHeightAboveBodyFraction"]
-                for v in (front_candidate, match)
-                if v.get("tipHeightAboveBodyFraction") is not None
-            ]
+            tip_sources = [("front", front_candidate), ("back", match)]
         else:
             confidence = SINGLE_VIEW_CONFIDENCE_CAP
             source_views = ["front"]
-            tip_heights = (
-                [front_candidate["tipHeightAboveBodyFraction"]]
-                if front_candidate.get("tipHeightAboveBodyFraction") is not None
-                else []
-            )
+            tip_sources = [("front", front_candidate)]
+
+        weighted_num, weighted_den = 0.0, 0.0
+        for slot, v in tip_sources:
+            height = v.get("tipHeightAboveBodyFraction")
+            if height is None:
+                continue
+            weight = 1.0 if handle_present_by_view.get(slot, True) else ISOLATION_DOWNWEIGHT
+            weighted_num += height * weight
+            weighted_den += weight
+        tip_height = round(weighted_num / weighted_den, 4) if weighted_den else None
+
         sides.append(
             {
                 "label": side_label,
                 "widthFraction": front_candidate["widthFraction"],
-                "tipHeightAboveBodyFraction": round(sum(tip_heights) / len(tip_heights), 4) if tip_heights else None,
+                "tipHeightAboveBodyFraction": tip_height,
                 "confidence": round(confidence, 4),
                 "sourceViews": source_views,
             }
@@ -253,6 +284,98 @@ def correspond_generic_feature(
 # treated as measurement noise, not a directional signal -- generic, not
 # tuned to one product's own gap-centre values.
 GAP_CENTRE_DRIFT_NOISE_FLOOR = 0.02
+
+# Phase 15 (Task 4/5): how much a view's own measurement is discounted
+# when that SAME view's independent handle detection failed (a sign its
+# thread-tracker likely merged two real features before they visually
+# separated) -- a soft constraint, not a hard exclusion; MEDIUM confidence
+# per Task 5's classification, not VERY_LOW.
+ISOLATION_DOWNWEIGHT = 0.4
+
+# Task 5's four-tier classification, as score thresholds.
+CONFIDENCE_HIGH_MIN = 0.75
+CONFIDENCE_MEDIUM_MIN = 0.45
+CONFIDENCE_LOW_MIN = 0.2
+
+
+def classify_confidence(score: float) -> str:
+    """Task 5: HIGH -> strong geometric constraint, MEDIUM -> soft
+    constraint, LOW -> supporting evidence only, VERY_LOW -> do not build
+    geometry from it. A label, not a gate -- callers decide what to do
+    with a LOW/VERY_LOW measurement; this never silently deletes data."""
+    if score >= CONFIDENCE_HIGH_MIN:
+        return "HIGH"
+    if score >= CONFIDENCE_MEDIUM_MIN:
+        return "MEDIUM"
+    if score >= CONFIDENCE_LOW_MIN:
+        return "LOW"
+    return "VERY_LOW"
+
+
+def score_measurement_confidence(protrusions_by_slot: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Task 4: a deterministic confidence model per (feature, view) --
+    visibility, isolation (did THIS view's own handle detection succeed,
+    i.e. is this measurement free of the handle-leg/strap conflation
+    documented in detect_structural_protrusions.py's docstring), cross-
+    view agreement, and measurement stability -- combined into one score,
+    classified per Task 5. Real, inspectable numbers, not a black-box
+    weight: every row states its own reason."""
+    rows: list[dict[str, Any]] = []
+    straps_by_view: dict[str, dict[bool, dict[str, Any]]] = {}
+    for slot, p in protrusions_by_slot.items():
+        straps = p.get("straps") or []
+        straps_by_view[slot] = {s["centreFraction"] < 0.5: s for s in straps}
+
+    for is_left, label in ((True, "LEFT_STRAP_TIP"), (False, "RIGHT_STRAP_TIP")):
+        for slot, p in protrusions_by_slot.items():
+            strap = straps_by_view.get(slot, {}).get(is_left)
+            if strap is None:
+                rows.append(
+                    {"feature": label, "view": slot, "measurement": None, "confidence": 0.0,
+                     "classification": "VERY_LOW", "reason": "no candidate detected in this view"}
+                )
+                continue
+            handle_isolated = p.get("handle") is not None
+            # cross-view agreement: compare against any other view with the same side
+            others = [
+                straps_by_view[other_slot][is_left]
+                for other_slot in straps_by_view
+                if other_slot != slot and is_left in straps_by_view[other_slot]
+            ]
+            agrees = None
+            if others and strap.get("tipHeightAboveBodyFraction") is not None:
+                deltas = [
+                    abs(strap["tipHeightAboveBodyFraction"] - o["tipHeightAboveBodyFraction"])
+                    for o in others
+                    if o.get("tipHeightAboveBodyFraction") is not None
+                ]
+                agrees = bool(deltas) and max(deltas) <= AGREEMENT_TOLERANCE
+
+            score = 0.5  # visible baseline
+            reasons = ["visible"]
+            if handle_isolated:
+                score += 0.3
+                reasons.append("this view's own handle detection cleanly separated, so its strap measurement is not contaminated by a merged handle leg")
+            else:
+                reasons.append("this view's own handle detection did not resolve -- its thread-tracker likely merged the handle's own leg into this strap measurement before they visually separated")
+            if agrees is True:
+                score += 0.2
+                reasons.append("agrees with the other view's own measurement within tolerance")
+            elif agrees is False:
+                score -= 0.2
+                reasons.append("disagrees with the other view's own measurement beyond tolerance")
+            score = max(0.0, min(1.0, score))
+            rows.append(
+                {
+                    "feature": label,
+                    "view": slot,
+                    "measurement": strap.get("tipHeightAboveBodyFraction"),
+                    "confidence": round(score, 4),
+                    "classification": classify_confidence(score),
+                    "reason": "; ".join(reasons),
+                }
+            )
+    return rows
 
 
 def analyze_assembly_symmetry(protrusions_by_slot: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:

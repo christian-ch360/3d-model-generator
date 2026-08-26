@@ -269,13 +269,37 @@ def carve(
         # already computes for the handle -- applying it here too replaces
         # a gap-only confidence with one that also reflects whether the
         # strap's photographed width is corroborated across views.
-        strap_estimate = correspond_straps({slot: p["straps"] for slot, p in protrusions_by_slot.items()})
+        # Phase 15 (Task 4): whether THAT SAME view's own handle detection
+        # resolved cleanly -- passed through so correspond_straps can
+        # down-weight a view whose strap measurement likely conflates the
+        # handle's own leg with the strap (see that function's docstring).
+        handle_present_by_view = {slot: p["handle"] is not None for slot, p in protrusions_by_slot.items()}
+        strap_estimate = correspond_straps(
+            {slot: p["straps"] for slot, p in protrusions_by_slot.items()}, handle_present_by_view
+        )
         for side in strap_estimate["sides"]:
             component = left_strap if side["label"] == "leftStrap" else right_strap
             if component is not None:
                 component["confidence"] = max(component.get("confidence", 0.0), side["confidence"])
                 component["sourceViews"] = side["sourceViews"]
-        body_max_y = max((v[1] for v in occupied), default=resolution - 1)
+        # Phase 15 (Task 1): a controlled resolution experiment (24/48/64,
+        # real six-view test) found the available headroom above the
+        # strap tops stays a near-constant ~4.2-4.7% of object height at
+        # EVERY resolution -- not a voxel-quantization problem. Directly
+        # inspecting the occupied set's own shape near the top (a narrow,
+        # centred remnant at y=44-46, not the straps' own wider footprint)
+        # showed body_max_y itself is a small opposing-view-fusion casualty
+        # of the SAME kind Phase 9-11 already fixed for the handle/straps
+        # themselves, just one voxel of it -- the object's real measured
+        # height (alignment.json) extends to the grid's own top edge
+        # (resolution-1), one voxel above what AND-fusion left standing.
+        # +1 recovers exactly that one real voxel (not the whole
+        # resolution-1 boundary blindly); measured effect: handleShape
+        # Fidelity 0.127->0.254, handleAssemblyFidelity 0.474->0.511, at a
+        # real but small (~0.3 percentage point) cost to front/back
+        # top-region error -- see Phase 15's own report for the full
+        # controlled comparison.
+        body_max_y = max((v[1] for v in occupied), default=resolution - 1) + 1
 
         # Phase 14 (Task 1/4/5/6): ONE continuous strap -> attachment ->
         # handle -> attachment -> strap assembly, replacing Phase 13's

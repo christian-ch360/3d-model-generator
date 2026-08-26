@@ -302,9 +302,32 @@ export interface ReconstructionFidelity {
     score: number | null;
     reason?: string;
   };
+  /** Phase 15: does the built height match what's REALISTICALLY
+   * achievable (measured evidence capped by the real available headroom),
+   * as opposed to handleAssemblyFidelity's comparison against the
+   * uncapped ideal. A low handleAssemblyFidelity alongside a high score
+   * here means the build correctly used everything the evidence AND the
+   * real geometry allow -- the shortfall is a genuine physical
+   * constraint, not a build defect. */
+  evidenceWeightedAssemblyFidelity: {
+    perLobe?: Record<string, { achievableHeightVoxels: number; builtHeightVoxels: number; ratio: number }>;
+    score: number | null;
+    reason?: string;
+  };
+  /** Phase 15: whether increasing voxel resolution actually buys more
+   * real headroom for the top structure (from an external controlled
+   * resolution sweep passed into compute_fidelity, not computed from a
+   * single mesh) -- near zero means resolution is not the bottleneck. */
+  topResolutionGain: {
+    resolutions?: number[];
+    headroomFractionByResolution?: Record<string, number>;
+    relativeGain?: number;
+    score: number | null;
+    reason?: string;
+  };
   /** 0-100. Composite of the five WEIGHTED sub-scores above (silhouette/
    * proportion/componentRecovery/surfaceFeatureRecovery/consistency) --
-   * handle/strap/frontStructure recovery and the Phase 13/14 fidelity
+   * handle/strap/frontStructure recovery and the Phase 13/14/15 fidelity
    * metrics above are diagnostic only. */
   compositeScore: number;
 }

@@ -512,6 +512,18 @@ export default function GeneratePage() {
                         ? result.reconstructionFidelity.handleAssemblyFidelity.reason ?? "n/a"
                         : `${(result.reconstructionFidelity.handleAssemblyFidelity.score * 100).toFixed(1)}%`}
                     </li>
+                    <li>
+                      Evidence-weighted assembly fidelity (vs. realistically achievable):{" "}
+                      {result.reconstructionFidelity.evidenceWeightedAssemblyFidelity.score == null
+                        ? result.reconstructionFidelity.evidenceWeightedAssemblyFidelity.reason ?? "n/a"
+                        : `${(result.reconstructionFidelity.evidenceWeightedAssemblyFidelity.score * 100).toFixed(1)}%`}
+                    </li>
+                    <li>
+                      Top-resolution gain:{" "}
+                      {result.reconstructionFidelity.topResolutionGain.score == null
+                        ? result.reconstructionFidelity.topResolutionGain.reason ?? "n/a"
+                        : `${(result.reconstructionFidelity.topResolutionGain.score * 100).toFixed(1)}%`}
+                    </li>
                   </ul>
                 </div>
               )}

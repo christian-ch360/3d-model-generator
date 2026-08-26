@@ -459,6 +459,90 @@ def score_handle_assembly_fidelity(
     }
 
 
+def score_evidence_weighted_assembly_fidelity(carve_summary: dict[str, Any]) -> dict[str, Any]:
+    """Phase 15 (Task 12): measures whether confidence-weighted evidence
+    was successfully converted into geometry -- a DIFFERENT question from
+    handleAssemblyFidelity's "did the build match the raw measured ideal".
+    That raw ideal (heightAboveBodyFraction) is not always something the
+    real 3D geometry can or should reach (Phase 15's own Task 1 experiment
+    found the available headroom is a genuine, resolution-independent
+    photographic constraint, not a defect to engineer around) -- this
+    metric instead compares the built height against the REALISTICALLY
+    ACHIEVABLE target for that lobe: min(measured, available headroom),
+    the same ceiling build_strap_handle_assembly() itself clamps to. A
+    build that correctly reaches everything the evidence AND the real
+    geometry allow scores high here even when handleAssemblyFidelity
+    (compared against the uncapped ideal) stays low -- the two together
+    tell you whether a low handleAssemblyFidelity reflects a genuine
+    build shortfall or a physically-unreachable target."""
+    handle = next((c for c in carve_summary.get("components", []) if c.get("label") == "handle"), None)
+    if handle is None or handle.get("geometricRepresentation") != "voxel-bridge":
+        return {"score": 0.0, "reason": "no reconstructed handle/strap assembly to evaluate"}
+    assembly = handle.get("assembly")
+    if not assembly or "centreHeadroom" not in assembly:
+        return {"score": None, "reason": "no per-lobe headroom recorded alongside the built assembly"}
+
+    straps = {c["label"]: c for c in carve_summary.get("components", []) if c.get("label") in ("leftStrap", "rightStrap")}
+    ratios: list[float] = []
+    per_lobe: dict[str, Any] = {}
+    for label, built_key, headroom_key in (
+        ("leftStrap", "leftTipHeightVoxels", "leftHeadroom"),
+        ("rightStrap", "rightTipHeightVoxels", "rightHeadroom"),
+    ):
+        strap = straps.get(label)
+        measured_tip = (strap or {}).get("measuredTip") or {}
+        measured_fraction = measured_tip.get("tipHeightAboveBodyFraction")
+        resolution = measured_tip.get("resolution")
+        built_height = assembly.get(built_key)
+        headroom = assembly.get(headroom_key)
+        if measured_fraction is None or not resolution or built_height is None or headroom is None:
+            continue
+        achievable = min(measured_fraction * resolution, headroom)
+        ratio = min(1.0, built_height / achievable) if achievable > 0 else 1.0
+        ratios.append(ratio)
+        per_lobe[label] = {"achievableHeightVoxels": round(achievable, 3), "builtHeightVoxels": built_height, "ratio": round(ratio, 4)}
+
+    handle_measured = handle.get("measuredEstimate") or {}
+    handle_resolution = handle.get("resolution")
+    handle_built = assembly.get("handleHeightVoxels")
+    handle_headroom = assembly.get("centreHeadroom")
+    if handle_measured.get("heightAboveBodyFraction") is not None and handle_resolution and handle_built is not None and handle_headroom is not None:
+        achievable = min(handle_measured["heightAboveBodyFraction"] * handle_resolution, handle_headroom)
+        ratio = min(1.0, handle_built / achievable) if achievable > 0 else 1.0
+        ratios.append(ratio)
+        per_lobe["handle"] = {"achievableHeightVoxels": round(achievable, 3), "builtHeightVoxels": handle_built, "ratio": round(ratio, 4)}
+
+    if not ratios:
+        return {"score": None, "reason": "no lobe had both an achievable target and a built height to compare"}
+    score = sum(ratios) / len(ratios)
+    return {"perLobe": per_lobe, "score": round(score, 4)}
+
+
+def score_top_resolution_gain(resolution_experiment: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Phase 15 (Task 1/12): whether increasing voxel resolution actually
+    buys more real headroom for the top structure, measured directly
+    rather than assumed. Takes a list of {resolution, headroomFraction}
+    readings (from an actual controlled sweep, e.g. 24/48/64) and reports
+    the headroom fraction's own relative change across them -- near zero
+    means resolution is NOT the bottleneck (this pipeline's own finding on
+    the real six-view fixture: ~4.2%-4.7% at every resolution tested), a
+    large positive change would mean it genuinely is."""
+    if not resolution_experiment or len(resolution_experiment) < 2:
+        return {"score": None, "reason": "need at least two resolutions to measure a gain"}
+    ordered = sorted(resolution_experiment, key=lambda r: r["resolution"])
+    fractions = [r.get("headroomFraction") for r in ordered]
+    if any(f is None for f in fractions):
+        return {"score": None, "reason": "missing headroomFraction in the supplied resolution experiment"}
+    lowest, highest = fractions[0], fractions[-1]
+    gain = (highest - lowest) / lowest if lowest else 0.0
+    return {
+        "resolutions": [r["resolution"] for r in ordered],
+        "headroomFractionByResolution": {str(r["resolution"]): r["headroomFraction"] for r in ordered},
+        "relativeGain": round(gain, 4),
+        "score": round(max(0.0, min(1.0, gain)), 4),
+    }
+
+
 def score_surface_feature_recovery(carve_summary: dict[str, Any]) -> dict[str, Any]:
     """Fraction of the expected high-confidence surface features (zipper,
     flap/pocket panel seam) that extract_surface_features.py detected AND
@@ -530,6 +614,7 @@ def compute_fidelity(
     carve_summary: dict[str, Any],
     alignment: dict[str, Any],
     silhouette_records: dict[str, Any],
+    resolution_experiment: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     silhouette = render_and_compare(mesh, descriptor["bounds"], silhouette_records, include_masks=True)
     depth_shape = score_depth_shape(mesh, silhouette_records)
@@ -554,6 +639,8 @@ def compute_fidelity(
     strap_shape_fidelity = score_strap_shape_fidelity(carve_summary)
     top_structure_fidelity = score_top_structure_fidelity(silhouette)
     handle_assembly_fidelity = score_handle_assembly_fidelity(carve_summary, handle_negative_space_fidelity)
+    evidence_weighted_assembly_fidelity = score_evidence_weighted_assembly_fidelity(carve_summary)
+    top_resolution_gain = score_top_resolution_gain(resolution_experiment)
 
     composite = (
         WEIGHTS["silhouette"] * silhouette["meanIoU"]
@@ -577,6 +664,8 @@ def compute_fidelity(
         "strapShapeFidelity": strap_shape_fidelity,
         "topStructureFidelity": top_structure_fidelity,
         "handleAssemblyFidelity": handle_assembly_fidelity,
+        "evidenceWeightedAssemblyFidelity": evidence_weighted_assembly_fidelity,
+        "topResolutionGain": top_resolution_gain,
         "multiViewConsistency": consistency,
         "compositeScore": round(composite * 100, 1),
     }

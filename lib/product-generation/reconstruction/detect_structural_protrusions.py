@@ -208,8 +208,29 @@ def detect_protrusions(record: dict[str, Any]) -> dict[str, Any]:
         elif not off_centre and first_width > 0 and (first_width / bbox_w if bbox_w else 0.0) <= MAX_HANDLE_WIDTH_FRACTION:
             # near-centre, narrow, visible from the object's own top edge --
             # exactly the loop-tip's own signature, not a strap candidate.
+            # Phase 15 (Task 1/2): this thread's OWN start row, converted
+            # the SAME way straps' own tipHeightAboveBodyFraction is --
+            # traced directly against the real photo (not assumed): the
+            # handle-material thread and BOTH strap threads start at the
+            # SAME row (row 1 of the scanned region, on the real fixture),
+            # meaning the handle's own peak sits at essentially the SAME
+            # height as the strap tips, not the ~16% ABOVE them that the
+            # gap-closure-based heightAboveBodyFraction below was being
+            # used to imply -- that field measures how tall the NEGATIVE
+            # SPACE (gap) persists before the object goes solid, a
+            # different physical quantity from "how high the handle's own
+            # material rises above the strap's own top", conflated in
+            # Phase 11-14. This is the correct measurement for the latter.
+            material_tip_row = thread["segments"][0][0]
+            material_height_above_body_fraction = (
+                round(((max_row - material_tip_row) / max_row) * TOP_REGION_FRACTION, 4) if max_row else 0.0
+            )
             handle_material_candidates.append(
-                {"widthFraction": round(first_width / bbox_w, 4) if bbox_w else 0.0, "centreFraction": round(centre, 4)}
+                {
+                    "widthFraction": round(first_width / bbox_w, 4) if bbox_w else 0.0,
+                    "centreFraction": round(centre, 4),
+                    "heightAboveBodyFraction": material_height_above_body_fraction,
+                }
             )
     straps.sort(key=lambda s: s["centreFraction"])
     # narrowest near-centre candidate is the most representative of the
@@ -290,6 +311,12 @@ def detect_protrusions(record: dict[str, Any]) -> dict[str, Any]:
                 # rather than assumed equal to the gap.
                 "materialWidthFraction": handle_material["widthFraction"] if handle_material else None,
                 "materialCentreFraction": handle_material["centreFraction"] if handle_material else None,
+                # Phase 15: the handle's own peak height above the strap
+                # tops, distinct from heightAboveBodyFraction above (which
+                # measures the negative-space gap's own depth, not the
+                # handle material's own height) -- None when no separate
+                # thread was found for it.
+                "materialHeightAboveBodyFraction": handle_material["heightAboveBodyFraction"] if handle_material else None,
             }
 
     return {
