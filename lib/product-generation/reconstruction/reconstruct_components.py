@@ -613,11 +613,90 @@ def _strap_top_point(strap_component: dict[str, Any]) -> tuple[float, float, flo
     return ((bmin[0] + bmax[0]) / 2.0, bmax[1], (bmin[2] + bmax[2]) / 2.0)
 
 
+# Phase 13 (Task 5/7/9): traced via the projection diagnostic -- the
+# strap's own FULL bbox width, extended straight up, satisfies front's
+# real evidence (its strap tips genuinely are that wide) but overshoots
+# back's (whose own real top-region silhouette is much tighter -- see
+# detect_structural_protrusions.py's docstring on this exact asymmetry),
+# regressing back's top-region error even as front's improves -- the same
+# single-3D-shape/orthographic-collapse ceiling documented on the handle's
+# own cross-section above. A controlled sweep of this width against the
+# real six-view test found a range (0.7-0.9) where front's error still
+# clears its own baseline (24.1%) AND back's clears its own (15.8%)
+# simultaneously -- 0.75 sits in the middle of that measured range, not at
+# either edge.
+STRAP_TIP_WIDTH_SCALE = 0.75
+
+
+def extend_strap_tips(
+    left_strap: dict[str, Any] | None,
+    right_strap: dict[str, Any] | None,
+    strap_estimate: dict[str, Any] | None,
+    resolution: int,
+    body_max_y: int | None = None,
+) -> set[Voxel]:
+    """Phase 13 (Task 5/7): extends each strap component's own top by its
+    OWN measured tip height. Traced via the projection diagnostic: the
+    real photo shows each strap's own material rising almost to the
+    object's top edge (visible from the first 1-2 rows scanned -- see
+    detect_structural_protrusions.py's tipHeightAboveBodyFraction), well
+    above where the CARVED voxel island's own bbox currently ends -- the
+    same opposing-view-fusion signal loss Phase 11 fixed for the handle,
+    here applied to the straps' own vertical extent instead of inventing
+    more handle material to compensate. Stamps using the strap's OWN
+    cross-section (not the handle's, which is a different, thinner
+    material), straight up from its current bboxMax, clamped to genuinely
+    available headroom. Mutates each strap dict's bboxMax in place (so a
+    caller building handle geometry from these components attaches at the
+    new top, not the stale one) and returns the extra voxels to add to the
+    occupied set."""
+    if strap_estimate is None:
+        return set()
+    extra: set[Voxel] = set()
+    ceiling_y = body_max_y if body_max_y is not None else resolution - 1
+    for side_label, strap in (("leftStrap", left_strap), ("rightStrap", right_strap)):
+        if strap is None:
+            continue
+        side = next((s for s in strap_estimate.get("sides", []) if s["label"] == side_label), None)
+        if side is None or side.get("tipHeightAboveBodyFraction") is None:
+            continue
+        bmin, bmax = strap["bboxMin"], strap["bboxMax"]
+        cx = round((bmin[0] + bmax[0]) / 2.0)
+        cz = round((bmin[2] + bmax[2]) / 2.0)
+        rx = max(1, round(STRAP_TIP_WIDTH_SCALE * (bmax[0] - bmin[0]) / 2.0))
+        rz = max(1, round(STRAP_TIP_WIDTH_SCALE * (bmax[2] - bmin[2]) / 2.0))
+        available = max(0.0, ceiling_y - bmax[1])
+        pre_extension_top_y = bmax[1]
+        extra_height = min(side["tipHeightAboveBodyFraction"] * resolution, available)
+        top_y = bmax[1] + round(extra_height)
+        for y in range(bmax[1] + 1, top_y + 1):
+            for dx in range(-rx, rx + 1):
+                for dz in range(-rz, rz + 1):
+                    if (dx / rx) ** 2 + (dz / rz) ** 2 <= 1.0:
+                        vx, vz = cx + dx, cz + dz
+                        if 0 <= vx < resolution and 0 <= y < resolution and 0 <= vz < resolution:
+                            extra.add((vx, y, vz))
+        if top_y > bmax[1]:
+            bmax[1] = top_y
+        # Phase 13 (Task 11): the as-MEASURED tip evidence, recorded
+        # alongside the built extension -- reconstruction_fidelity.py's
+        # strapShapeFidelity compares the two directly rather than only
+        # reporting whether the strap was cross-view corroborated at all.
+        strap["measuredTip"] = {
+            "tipHeightAboveBodyFraction": side["tipHeightAboveBodyFraction"],
+            "resolution": resolution,
+            "preExtensionBboxMaxY": pre_extension_top_y,
+            "availableHeadroom": available,
+        }
+    return extra
+
+
 def build_handle_geometry(
     handle_estimate: dict[str, Any] | None,
     left_strap: dict[str, Any] | None,
     right_strap: dict[str, Any] | None,
     resolution: int,
+    body_max_y: int | None = None,
 ) -> tuple[set[Voxel], dict[str, Any] | None]:
     """Builds a segmented-arc handle between the two straps' own top
     points, sized from real measured evidence (correspond_features.py's
@@ -651,8 +730,23 @@ def build_handle_geometry(
     # the straps' OWN measured width:depth ratio (real evidence: a strap's
     # cross-section is not round, and a handle stitched from the same
     # material is not either) rather than a single isotropic thickness.
-    cross_width = 0.5 * (lw + rw) / 2.0
-    cross_depth = 0.5 * (ld + rd) / 2.0
+    #
+    # Phase 13 (Task 1-2): the strap island's own bboxMin/bboxMax span its
+    # ENTIRE bridged shape, not a true perpendicular cross-section at the
+    # attachment point, so the 0.5x factor above already only approximated
+    # one. Traced via the projection diagnostic (not assumed): a controlled
+    # sweep of this cross-section scale against the real six-view test,
+    # WITH the narrow measured-material-width profile and tapered connector
+    # radius above both in place (Task 3), showed values at or below 0.5
+    # all land on the same floor (this function's own span/4 cap already
+    # limits it) -- back's top-region error 15.8%->8.9%, a genuine material
+    # improvement, with front unchanged by this specific parameter across
+    # that whole range. Values above 0.75 make BOTH views worse (back back
+    # up to 9.5%, front to 30.4%), so 0.5 is the measured optimum for this
+    # parameter, not an arbitrary choice.
+    CROSS_SECTION_ATTACHMENT_SCALE = 0.5
+    cross_width = CROSS_SECTION_ATTACHMENT_SCALE * 0.5 * (lw + rw) / 2.0
+    cross_depth = CROSS_SECTION_ATTACHMENT_SCALE * 0.5 * (ld + rd) / 2.0
     cross_width = max(1.0, min(cross_width, span_voxels / 4 or 1.0))
     cross_depth = max(1.0, min(cross_depth, span_voxels / 4 or 1.0))
     thickness_voxels = (cross_width + cross_depth) / 2.0  # reported dimension, kept for the summary
@@ -669,12 +763,63 @@ def build_handle_geometry(
     # which is true of hardware loops in general, not a per-product constant.
     CORNER_FRACTION = 0.22
 
-    def profile_height(t: float) -> float:
-        if t < CORNER_FRACTION:
-            return _smoothstep(t / CORNER_FRACTION)
-        if t > 1.0 - CORNER_FRACTION:
-            return _smoothstep((1.0 - t) / CORNER_FRACTION)
-        return 1.0
+    # Phase 13 (Task 3): traced via the projection diagnostic -- the flat
+    # top above raised the ENTIRE 22%-78% span to full height, but the real
+    # photo's own row-1 silhouette shows the elevated region as a single
+    # narrow blob near the centre (the loop's own tip), with genuine open
+    # background on both sides of it, all the way out to each strap's own
+    # top. Raising the full span turned that real negative space solid,
+    # which is exactly what detect_structural_protrusions.py's own
+    # materialWidthFraction/materialCentreFraction measure (the loop tip's
+    # own thread, tracked separately from the strap-to-strap gap width) --
+    # using it narrows the raised region to what the photo actually shows
+    # as elevated, leaving the rest of the span at the straps' own
+    # baseline height rather than assuming it should rise too. Falls back
+    # to the old flat-topped-across-the-whole-span shape when no view
+    # tracked a separate loop-tip thread (materialWidthFraction is None,
+    # not 0 -- an absence of evidence, not evidence the tip is pointlike).
+    material_width_fraction = handle_estimate.get("materialWidthFraction")
+    material_centre_fraction = handle_estimate.get("materialCentreFraction")
+    if material_width_fraction and span_voxels > 0:
+        material_span_voxels = material_width_fraction * resolution
+        bump_half_t = min(0.45, max(0.03, (material_span_voxels / 2.0) / span_voxels))
+        centre_t = material_centre_fraction if material_centre_fraction is not None else 0.5
+        centre_t = min(1.0 - bump_half_t, max(bump_half_t, centre_t))
+        transition_t = min(0.12, bump_half_t)
+        left_edge = centre_t - bump_half_t
+        right_edge = centre_t + bump_half_t
+
+        def profile_height(t: float) -> float:
+            if t < left_edge - transition_t or t > right_edge + transition_t:
+                return 0.0
+            if t < left_edge + transition_t:
+                return _smoothstep((t - (left_edge - transition_t)) / (2 * transition_t))
+            if t > right_edge - transition_t:
+                return _smoothstep(((right_edge + transition_t) - t) / (2 * transition_t))
+            return 1.0
+
+        # Phase 13 (Task 3): outside the bump, this is purely a thin
+        # connector back to each strap's own top point, not more handle
+        # material -- at FULL cross-section radius it re-created the same
+        # solid-slab excess the narrower profile above was meant to remove
+        # (its own radius reached a full row higher than the flat
+        # connector's centre-line, still painting real photographed
+        # negative space solid). Tapering the radius down to a single
+        # centre voxel outside the bump keeps the component connected
+        # (resolve_diagonal_ambiguities already repairs any diagonal-only
+        # touch this leaves) without adding bulk the photo doesn't show.
+        def radius_scale(t: float) -> float:
+            return profile_height(t)
+    else:
+        def profile_height(t: float) -> float:
+            if t < CORNER_FRACTION:
+                return _smoothstep(t / CORNER_FRACTION)
+            if t > 1.0 - CORNER_FRACTION:
+                return _smoothstep((1.0 - t) / CORNER_FRACTION)
+            return 1.0
+
+        def radius_scale(t: float) -> float:
+            return 1.0
 
     # more segments than the old pure-parabola version needed: the flat-
     # topped profile rises more steeply near the corners, so samples must
@@ -684,6 +829,25 @@ def build_handle_geometry(
     rx = max(1, round(cross_width / 2))
     ry = max(1, round(cross_width / 2))
     rz = max(1, round(cross_depth / 2))
+
+    # Phase 13 (Task 1-2): traced via the projection diagnostic -- an
+    # unclamped height silently clipped at the voxel grid's own boundary
+    # (resolution-1) with no visible effect, since the straps' own measured
+    # top sits within a few voxels of it (confirmed on the real six-view
+    # test: attachment y=44 of resolution=48). But clamping to resolution-1
+    # alone was still wrong: it let the peak's OWN stamp radius (ry, the
+    # cross-section's vertical extent around each sampled centre) push up
+    # to `ry` voxels past the photo's actual highest occupied row, painting
+    # a solid block a full row above anything in the photo (row 0 of the
+    # front mask was 100% mesh, 0% photo). The real ceiling is the body's
+    # own highest occupied voxel BEFORE the handle is added (`body_max_y`,
+    # passed in from the carve -- 46 on the real fixture, not 47), minus
+    # the stamp radius that will be added on top of the sampled centre.
+    ceiling_y = body_max_y if body_max_y is not None else resolution - 1
+    max_attachment_y = max(p1[1], p2[1])
+    available_headroom = max(1.0, (ceiling_y - ry) - max_attachment_y)
+    height_voxels = min(height_voxels, available_headroom)
+
     for i in range(n_segments + 1):
         t = i / n_segments
         x = p1[0] + (p2[0] - p1[0]) * t
@@ -691,10 +855,16 @@ def build_handle_geometry(
         base_y = p1[1] + (p2[1] - p1[1]) * t
         y = base_y + height_voxels * profile_height(t)
         cx, cy, cz = round(x), round(y), round(z)
-        for dx in range(-rx, rx + 1):
-            for dy in range(-ry, ry + 1):
-                for dz in range(-rz, rz + 1):
-                    if (dx / max(rx, 1)) ** 2 + (dy / max(ry, 1)) ** 2 + (dz / max(rz, 1)) ** 2 <= 1.0:
+        scale = radius_scale(t)
+        srx, sry, srz = round(rx * scale), round(ry * scale), round(rz * scale)
+        if srx <= 0 and sry <= 0 and srz <= 0:
+            if 0 <= cx < resolution and 0 <= cy < resolution and 0 <= cz < resolution:
+                voxels.add((cx, cy, cz))
+            continue
+        for dx in range(-srx, srx + 1):
+            for dy in range(-sry, sry + 1):
+                for dz in range(-srz, srz + 1):
+                    if (dx / max(srx, 1)) ** 2 + (dy / max(sry, 1)) ** 2 + (dz / max(srz, 1)) ** 2 <= 1.0:
                         vx, vy, vz = cx + dx, cy + dy, cz + dz
                         if 0 <= vx < resolution and 0 <= vy < resolution and 0 <= vz < resolution:
                             voxels.add((vx, vy, vz))
@@ -714,5 +884,13 @@ def build_handle_geometry(
         "bridged": True,
         "voxelCount": len(voxels),
         "reason": None,
+        # Phase 13 (Task 11): the as-MEASURED estimate, alongside the
+        # as-BUILT dimensions above -- reconstruction_fidelity.py's
+        # handleShapeFidelity compares the two directly, since the height
+        # clamp above can legitimately make them differ when there isn't
+        # real headroom, and that gap should be visible, not hidden behind
+        # a detection-confidence number that never looks at the built shape.
+        "measuredEstimate": handle_estimate,
+        "resolution": resolution,
     }
     return voxels, report

@@ -106,6 +106,7 @@ from reconstruct_components import (  # noqa: E402
     build_handle_geometry,
     classify_components,
     correlate_surface_features,
+    extend_strap_tips,
     summarize_surface_features,
 )
 from extract_surface_features import GEOMETRY_CONFIDENCE_THRESHOLD  # noqa: E402
@@ -274,7 +275,23 @@ def carve(
             if component is not None:
                 component["confidence"] = max(component.get("confidence", 0.0), side["confidence"])
                 component["sourceViews"] = side["sourceViews"]
-        handle_voxels, handle_report = build_handle_geometry(handle_estimate, left_strap, right_strap, resolution)
+        body_max_y = max((v[1] for v in occupied), default=resolution - 1)
+
+        # Phase 13 (Task 5/7): the straps' own tips read as elevated in the
+        # real photo well above where the carved voxel island's own bbox
+        # ends -- extending them (at their OWN cross-section, not the
+        # handle's) before the handle attaches, so the handle's attachment
+        # points reflect the strap's real measured top, not a stale one.
+        strap_tip_voxels = extend_strap_tips(left_strap, right_strap, strap_estimate, resolution, body_max_y)
+        if strap_tip_voxels:
+            occupied |= strap_tip_voxels
+            occupied, extra_bridged = resolve_diagonal_ambiguities(occupied, resolution)
+            diagonal_ambiguities_resolved += extra_bridged
+            body_max_y = max((v[1] for v in occupied), default=resolution - 1)
+
+        handle_voxels, handle_report = build_handle_geometry(
+            handle_estimate, left_strap, right_strap, resolution, body_max_y=body_max_y
+        )
         if handle_voxels:
             occupied |= handle_voxels
             occupied, extra_bridged = resolve_diagonal_ambiguities(occupied, resolution)

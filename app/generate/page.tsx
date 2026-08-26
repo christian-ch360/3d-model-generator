@@ -478,6 +478,35 @@ export default function GeneratePage() {
                     <li>Straps: {(result.reconstructionFidelity.strapRecovery.score * 100).toFixed(1)}%</li>
                     <li>Front structure (zipper/flap seam): {(result.reconstructionFidelity.frontStructureRecovery.score * 100).toFixed(1)}%</li>
                   </ul>
+                  <p className="mt-3 text-[11px] font-medium text-[var(--foreground)]">
+                    Phase 13: does the built shape match what was measured (not part of the composite score):
+                  </p>
+                  <ul className="mt-1 space-y-0.5 text-[11.5px] leading-relaxed text-[var(--secondary)]">
+                    <li>
+                      Handle shape fidelity:{" "}
+                      {result.reconstructionFidelity.handleShapeFidelity.score == null
+                        ? result.reconstructionFidelity.handleShapeFidelity.reason ?? "n/a"
+                        : `${(result.reconstructionFidelity.handleShapeFidelity.score * 100).toFixed(1)}%`}
+                    </li>
+                    <li>
+                      Handle negative-space fidelity:{" "}
+                      {result.reconstructionFidelity.handleNegativeSpaceFidelity.score == null
+                        ? result.reconstructionFidelity.handleNegativeSpaceFidelity.reason ?? "n/a"
+                        : `${(result.reconstructionFidelity.handleNegativeSpaceFidelity.score * 100).toFixed(1)}%`}
+                    </li>
+                    <li>
+                      Strap shape fidelity:{" "}
+                      {result.reconstructionFidelity.strapShapeFidelity.score == null
+                        ? result.reconstructionFidelity.strapShapeFidelity.reason ?? "n/a"
+                        : `${(result.reconstructionFidelity.strapShapeFidelity.score * 100).toFixed(1)}%`}
+                    </li>
+                    <li>
+                      Top structure fidelity:{" "}
+                      {result.reconstructionFidelity.topStructureFidelity.score == null
+                        ? result.reconstructionFidelity.topStructureFidelity.reason ?? "n/a"
+                        : `${(result.reconstructionFidelity.topStructureFidelity.score * 100).toFixed(1)}%`}
+                    </li>
+                  </ul>
                 </div>
               )}
 

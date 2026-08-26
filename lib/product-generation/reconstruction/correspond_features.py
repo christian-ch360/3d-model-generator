@@ -55,6 +55,25 @@ GEOMETRY_MIN_CONFIDENCE = 0.4  # below this: reported, but not converted to any 
 INDEPENDENT_COMPONENT_MIN_CONFIDENCE = 0.55  # below this but above GEOMETRY_MIN_CONFIDENCE: surface-only
 
 
+# Phase 13 (Task 1-2, traced via the projection diagnostic, not assumed):
+# "heightAboveBodyFraction" from the TOP view is NOT the same physical
+# quantity as from FRONT/BACK. Front/back scan downward from the object's
+# own top edge along its real vertical (Y) axis, so their gap-closure row
+# genuinely measures height above the body. Top scans downward from ITS
+# OWN top edge, which corresponds to the object's DEPTH (front-to-back)
+# axis, not height -- averaging the two blended a vertical measurement
+# with a depth measurement under the same field name. Measured effect: a
+# controlled height sweep (0%-100% of the blended value) showed BOTH
+# front's and back's own top-region projection error were minimized
+# around 75% of the front+top blend -- almost exactly front's OWN
+# unblended measurement, confirming top's contribution was diluting a
+# valid signal with an unrelated one, not adding a second true vote. Only
+# front/back (the axis-consistent views) now feed the height estimate;
+# top/other views still feed width/centre/confidence, where the axes DO
+# correspond across views.
+_HEIGHT_AXIS_CONSISTENT_SLOTS = {"front", "back"}
+
+
 def correspond_handle(
     handle_by_view: dict[str, dict[str, float] | None],
 ) -> dict[str, Any] | None:
@@ -66,19 +85,29 @@ def correspond_handle(
         return None  # stage 1 found nothing anywhere -- no hallucination
 
     widths = [h["widthFraction"] for h in supporting.values()]
-    heights = [h["heightAboveBodyFraction"] for h in supporting.values()]
     centres = [h["centreFraction"] for h in supporting.values()]
+    height_sources = {slot: h for slot, h in supporting.items() if slot in _HEIGHT_AXIS_CONSISTENT_SLOTS}
+    heights = [h["heightAboveBodyFraction"] for h in (height_sources or supporting).values()]
+    # Phase 13 (Task 3): the loop-tip's own measured material width/centre,
+    # distinct from widthFraction (the GAP between the straps) -- not every
+    # supporting view finds a separate near-centre thread for it (e.g.
+    # back's handle is often None entirely), so this is None, not 0, when
+    # nothing measured it, rather than silently defaulting to "no material".
+    material_widths = [h["materialWidthFraction"] for h in supporting.values() if h.get("materialWidthFraction") is not None]
+    material_centres = [h["materialCentreFraction"] for h in supporting.values() if h.get("materialCentreFraction") is not None]
 
     width_fraction = sum(widths) / len(widths)
     height_fraction = sum(heights) / len(heights)
     centre_fraction = sum(centres) / len(centres)
+    material_width_fraction = sum(material_widths) / len(material_widths) if material_widths else None
+    material_centre_fraction = sum(material_centres) / len(material_centres) if material_centres else None
 
     if len(supporting) == 1:
         confidence = SINGLE_VIEW_CONFIDENCE_CAP
         agreement = None
     else:
         width_spread = (max(widths) - min(widths)) / max(widths, default=1) if max(widths) else 0.0
-        height_spread = (max(heights) - min(heights)) / max(heights, default=1) if max(heights) else 0.0
+        height_spread = (max(heights) - min(heights)) / max(heights, default=1) if len(heights) > 1 and max(heights) else 0.0
         agreement = max(width_spread, height_spread)
         confidence = MULTI_VIEW_CONFIDENCE_CAP if agreement <= AGREEMENT_TOLERANCE else SINGLE_VIEW_CONFIDENCE_CAP
 
@@ -91,6 +120,8 @@ def correspond_handle(
         "widthFraction": round(width_fraction, 4),
         "heightAboveBodyFraction": round(height_fraction, 4),
         "centreFraction": round(centre_fraction, 4),
+        "materialWidthFraction": round(material_width_fraction, 4) if material_width_fraction is not None else None,
+        "materialCentreFraction": round(material_centre_fraction, 4) if material_centre_fraction is not None else None,
         "confidence": round(confidence, 4),
         "sourceViews": sorted(supporting.keys()),
         "agreement": round(agreement, 4) if agreement is not None else None,
@@ -122,13 +153,24 @@ def correspond_straps(
             )
             confidence = MULTI_VIEW_CONFIDENCE_CAP if width_spread <= AGREEMENT_TOLERANCE else SINGLE_VIEW_CONFIDENCE_CAP
             source_views = ["front", "back"]
+            tip_heights = [
+                v["tipHeightAboveBodyFraction"]
+                for v in (front_candidate, match)
+                if v.get("tipHeightAboveBodyFraction") is not None
+            ]
         else:
             confidence = SINGLE_VIEW_CONFIDENCE_CAP
             source_views = ["front"]
+            tip_heights = (
+                [front_candidate["tipHeightAboveBodyFraction"]]
+                if front_candidate.get("tipHeightAboveBodyFraction") is not None
+                else []
+            )
         sides.append(
             {
                 "label": side_label,
                 "widthFraction": front_candidate["widthFraction"],
+                "tipHeightAboveBodyFraction": round(sum(tip_heights) / len(tip_heights), 4) if tip_heights else None,
                 "confidence": round(confidence, 4),
                 "sourceViews": source_views,
             }

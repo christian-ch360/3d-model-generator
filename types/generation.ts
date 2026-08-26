@@ -261,9 +261,39 @@ export interface ReconstructionFidelity {
     confidenceByFeature: Record<string, number>;
     score: number;
   };
+  /** Phase 13: also reported independently, NOT part of the composite --
+   * these ask "does the BUILT shape match what was measured", a different
+   * question from "was it detected with enough cross-view confidence"
+   * (handleRecovery/strapRecovery) or "does the projected silhouette
+   * match" (silhouetteFidelity). A low score here can be legitimate (a
+   * height clamped by real voxel-grid headroom, for example) rather than
+   * a defect -- see the `reason` fields for why. */
+  handleShapeFidelity: {
+    measuredHeightVoxels?: number;
+    builtHeightVoxels?: number;
+    relativeError?: number;
+    score: number | null;
+    reason?: string;
+  };
+  handleNegativeSpaceFidelity: {
+    perView?: Record<string, { backgroundPixels: number; wronglyFilledPixels: number; score: number }>;
+    score: number | null;
+    reason?: string;
+  };
+  strapShapeFidelity: {
+    perSide?: Record<string, { expectedExtraVoxels?: number; builtExtraVoxels?: number; score: number; note?: string }>;
+    score: number | null;
+    reason?: string;
+  };
+  topStructureFidelity: {
+    topRegionErrorByView?: Record<string, number>;
+    score: number | null;
+    reason?: string;
+  };
   /** 0-100. Composite of the five WEIGHTED sub-scores above (silhouette/
    * proportion/componentRecovery/surfaceFeatureRecovery/consistency) --
-   * handle/strap/frontStructure recovery are diagnostic only. */
+   * handle/strap/frontStructure recovery and the four Phase 13 fidelity
+   * metrics above are diagnostic only. */
   compositeScore: number;
 }
 

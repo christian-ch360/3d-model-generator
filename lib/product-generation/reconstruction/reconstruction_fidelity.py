@@ -258,6 +258,142 @@ def score_front_structure_recovery(carve_summary: dict[str, Any]) -> dict[str, A
     }
 
 
+def score_handle_shape_fidelity(carve_summary: dict[str, Any]) -> dict[str, Any]:
+    """Phase 13 (Task 11): does the BUILT handle geometry's own height
+    match what was actually measured, not just whether a handle was found
+    across enough views at high enough confidence (handleRecovery already
+    reports that). The height clamp fixed in this phase (Task 1-2) means
+    the as-built height can legitimately fall short of the as-measured
+    estimate when there isn't real headroom for it -- that gap is exactly
+    what this metric surfaces, honestly, rather than hiding it behind a
+    detection-confidence number that never looked at the built shape."""
+    handle = next((c for c in carve_summary.get("components", []) if c.get("label") == "handle"), None)
+    if handle is None or handle.get("geometricRepresentation") != "voxel-bridge":
+        return {"score": 0.0, "reason": "no reconstructed handle geometry to compare against measured evidence"}
+    measured = handle.get("measuredEstimate") or {}
+    built = handle.get("estimatedDimensions") or {}
+    resolution = handle.get("resolution")
+    if not measured or not resolution:
+        return {"score": None, "reason": "no measured estimate recorded alongside the built geometry"}
+    measured_height_voxels = measured.get("heightAboveBodyFraction", 0.0) * resolution
+    built_height_voxels = built.get("height", 0.0)
+    if measured_height_voxels <= 0:
+        return {"score": None, "reason": "measured height was zero"}
+    rel_error = abs(built_height_voxels - measured_height_voxels) / measured_height_voxels
+    score = max(0.0, 1.0 - rel_error)
+    return {
+        "measuredHeightVoxels": round(measured_height_voxels, 3),
+        "builtHeightVoxels": round(built_height_voxels, 3),
+        "relativeError": round(rel_error, 4),
+        "score": round(score, 4),
+    }
+
+
+def score_handle_negative_space_fidelity(silhouette_comparison: dict[str, Any]) -> dict[str, Any]:
+    """Phase 13 (Task 6): the negative space beside/under the handle loop
+    -- background in the real photo -- as its own first-class measurement,
+    independent from whether a handle was detected at all. Reuses the
+    existing per-view diff masks (render_projection.py, called with
+    include_masks=True by the caller): within the photo's own TOP region
+    band, of the pixels the photo shows as background, what fraction did
+    the mesh wrongly fill in (excess)? A solid-slab handle that ignores
+    real negative space scores low here even if handleRecovery's own
+    confidence is high, since that confidence only reflects cross-view
+    agreement on the handle's presence, never its shape."""
+    per_view_scores: dict[str, Any] = {}
+    for slot in ("front", "back"):
+        view = silhouette_comparison["perView"].get(slot)
+        if view is None or "masks" not in view:
+            continue
+        photo = view["masks"]["photo"]
+        excess = view["masks"]["excess"]
+        top_rows = max(1, round(len(photo) * REGION_ROW_BANDS_TOP_FRACTION))
+        background_count = 0
+        excess_count = 0
+        for row in range(top_rows):
+            for col in range(len(photo[row])):
+                if not photo[row][col]:
+                    background_count += 1
+                    if excess[row][col]:
+                        excess_count += 1
+        if background_count == 0:
+            continue
+        per_view_scores[slot] = {
+            "backgroundPixels": background_count,
+            "wronglyFilledPixels": excess_count,
+            "score": round(1.0 - excess_count / background_count, 4),
+        }
+    if not per_view_scores:
+        return {"score": None, "reason": "no front/back photo evidence available"}
+    overall = sum(v["score"] for v in per_view_scores.values()) / len(per_view_scores)
+    return {"perView": per_view_scores, "score": round(overall, 4)}
+
+
+REGION_ROW_BANDS_TOP_FRACTION = 0.15
+
+
+def score_strap_shape_fidelity(carve_summary: dict[str, Any]) -> dict[str, Any]:
+    """Phase 13 (Task 7): does each strap's BUILT geometry (post
+    extension) match its OWN measured tip height/width, separate from
+    strapRecovery's existing confidence (which only says the strap was
+    corroborated across views, never whether its final shape matches)."""
+    straps = {c["label"]: c for c in carve_summary.get("components", []) if c.get("label") in ("leftStrap", "rightStrap")}
+    if not straps:
+        return {"score": 0.0, "reason": "no strap components found"}
+    per_side: dict[str, Any] = {}
+    for label, strap in straps.items():
+        measured = strap.get("measuredTip") or {}
+        if not measured:
+            continue
+        resolution = measured.get("resolution")
+        measured_height = measured.get("tipHeightAboveBodyFraction", 0.0) * resolution if resolution else None
+        built_top_y = strap.get("bboxMax", [0, 0, 0])[1]
+        base_top_y = measured.get("preExtensionBboxMaxY")
+        if measured_height is None or base_top_y is None:
+            continue
+        built_extra = built_top_y - base_top_y
+        available = measured.get("availableHeadroom", built_extra)
+        expected_extra = min(measured_height, available) if available is not None else measured_height
+        if expected_extra <= 0:
+            per_side[label] = {"score": 1.0, "note": "no headroom was available to extend into"}
+            continue
+        rel_error = abs(built_extra - expected_extra) / expected_extra
+        per_side[label] = {
+            "expectedExtraVoxels": round(expected_extra, 3),
+            "builtExtraVoxels": built_extra,
+            "score": round(max(0.0, 1.0 - rel_error), 4),
+        }
+    if not per_side:
+        return {"score": None, "reason": "no measured tip evidence recorded alongside the built straps"}
+    overall = sum(v["score"] for v in per_side.values()) / len(per_side)
+    return {"perSide": per_side, "score": round(overall, 4)}
+
+
+def score_top_structure_fidelity(diagnostic: dict[str, Any] | None) -> dict[str, Any]:
+    """Phase 13 (Task 11): the top-region regional error from the
+    six-view diagnostic (render_projection.py's regional_error), restricted
+    to front/back -- the views this pipeline already trusts as reliable
+    geometry signal (left/right/top/bottom are camera-uncertain, not true
+    orthographic -- see diagnose_reconstruction.py) -- turned into a
+    fidelity score so this phase's own core objective (closing the
+    front/back top-region discrepancy) has a persistent, independently
+    reported metric, not just a one-off diagnostic printout."""
+    if diagnostic is None:
+        return {"score": None, "reason": "no diagnostic supplied"}
+    per_view = diagnostic.get("perView", {})
+    errors = {}
+    for slot in ("front", "back"):
+        view = per_view.get(slot)
+        if view is None:
+            continue
+        errors[slot] = view.get("regionalError", {}).get("top")
+    errors = {k: v for k, v in errors.items() if v is not None}
+    if not errors:
+        return {"score": None, "reason": "no front/back regional error available"}
+    avg_error = sum(errors.values()) / len(errors)
+    return {"topRegionErrorByView": {k: round(v, 4) for k, v in errors.items()}, "score": round(max(0.0, 1.0 - avg_error), 4)}
+
+
 def score_surface_feature_recovery(carve_summary: dict[str, Any]) -> dict[str, Any]:
     """Fraction of the expected high-confidence surface features (zipper,
     flap/pocket panel seam) that extract_surface_features.py detected AND
@@ -330,7 +466,7 @@ def compute_fidelity(
     alignment: dict[str, Any],
     silhouette_records: dict[str, Any],
 ) -> dict[str, Any]:
-    silhouette = render_and_compare(mesh, descriptor["bounds"], silhouette_records)
+    silhouette = render_and_compare(mesh, descriptor["bounds"], silhouette_records, include_masks=True)
     depth_shape = score_depth_shape(mesh, silhouette_records)
     proportion = score_proportion(mesh, alignment, depth_shape)
     consistency = score_consistency(alignment)
@@ -343,6 +479,15 @@ def compute_fidelity(
     handle_recovery = score_handle_recovery(carve_summary)
     strap_recovery = score_strap_recovery(carve_summary)
     front_structure_recovery = score_front_structure_recovery(carve_summary)
+    # Phase 13 (Task 6/7/11): also independent of the composite and of the
+    # WEIGHTS above, for the same reason -- these ask "does the built shape
+    # match what was measured", a different question from "was it detected
+    # with enough cross-view confidence" (handleRecovery/strapRecovery) or
+    # "does the projected silhouette match" (silhouetteFidelity).
+    handle_shape_fidelity = score_handle_shape_fidelity(carve_summary)
+    handle_negative_space_fidelity = score_handle_negative_space_fidelity(silhouette)
+    strap_shape_fidelity = score_strap_shape_fidelity(carve_summary)
+    top_structure_fidelity = score_top_structure_fidelity(silhouette)
 
     composite = (
         WEIGHTS["silhouette"] * silhouette["meanIoU"]
@@ -361,6 +506,10 @@ def compute_fidelity(
         "handleRecovery": handle_recovery,
         "strapRecovery": strap_recovery,
         "frontStructureRecovery": front_structure_recovery,
+        "handleShapeFidelity": handle_shape_fidelity,
+        "handleNegativeSpaceFidelity": handle_negative_space_fidelity,
+        "strapShapeFidelity": strap_shape_fidelity,
+        "topStructureFidelity": top_structure_fidelity,
         "multiViewConsistency": consistency,
         "compositeScore": round(composite * 100, 1),
     }

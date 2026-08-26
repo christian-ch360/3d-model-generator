@@ -126,6 +126,22 @@ def detect_protrusions(record: dict[str, Any]) -> dict[str, Any]:
         return e - s + 1
 
     straps = []
+    # Phase 13 (Task 3): the handle's own MATERIAL width -- as opposed to
+    # the gap-between-straps width already tracked below -- was never
+    # measured at all; build_handle_geometry had no choice but to span a
+    # solid tube across the FULL strap-to-strap distance, filling in real
+    # negative space the photo shows as open on both sides of the loop's
+    # own tip. Traced via the projection diagnostic: front's real row-1
+    # silhouette is three separate blobs (left strap tip, then a gap, then
+    # a narrow ~5px central blob -- the loop's own tip -- then a gap, then
+    # the right strap tip), not one continuous elevated span. That central
+    # blob is already tracked here as an ordinary thread (the same
+    # candidate-thread tracking used for straps) -- it just fails the
+    # strap test because it stays near-centre rather than off to one side,
+    # so it was being silently discarded. Reusing it directly, the same
+    # way a strap's own width is read from its thread, gives the handle's
+    # real material width instead of assuming it fills the whole gap.
+    handle_material_candidates: list[dict[str, Any]] = []
     for thread in candidates:
         first_width = width_of(thread, 0)
         # not just the first row's width: some products show the strap
@@ -156,10 +172,25 @@ def detect_protrusions(record: dict[str, Any]) -> dict[str, Any]:
         merge_fraction = merge_row / max_row if max_row else 1.0
         _row, rep_s, rep_e = thread["segments"][representative_row]
         centre = (rep_s + rep_e) / 2 / bbox_w if bbox_w else 0.5
+        # Phase 13 (Task 5/7): how far above the object's own top edge this
+        # strap's OWN material is already visible -- traced via the
+        # projection diagnostic: front's real row-1 silhouette shows both
+        # strap tips elevated almost as high as the handle's own tip (the
+        # strap thread starts within the first 1-2 scanned rows, same as
+        # the handle-material thread above), but the 3D CARVED strap
+        # component's own bbox tops out several rows lower -- the same
+        # opposing-view-fusion signal loss Phase 11 already fixed for the
+        # handle, just never applied to the straps' own vertical extent.
+        # Converted to the same top-region-fraction frame as
+        # heightAboveBodyFraction, from the FIRST row this thread is
+        # tracked (near the object's own top), not the last.
+        tip_row = thread["segments"][0][0]
+        tip_height_above_body_fraction = round(((max_row - tip_row) / max_row) * TOP_REGION_FRACTION, 4) if max_row else 0.0
         entry = {
             "widthFraction": round(width_fraction, 4),
             "mergeRowFraction": round(merge_fraction, 4),
             "centreFraction": round(centre, 4),
+            "tipHeightAboveBodyFraction": tip_height_above_body_fraction,
             "segments": thread["segments"],
         }
         # a strap sits toward one side, not centred (that's the handle's
@@ -174,7 +205,17 @@ def detect_protrusions(record: dict[str, Any]) -> dict[str, Any]:
         sustained = len(thread["segments"]) >= 3
         if width_fraction >= MIN_STRAP_WIDTH_FRACTION and off_centre and sustained:
             straps.append(entry)
+        elif not off_centre and first_width > 0 and (first_width / bbox_w if bbox_w else 0.0) <= MAX_HANDLE_WIDTH_FRACTION:
+            # near-centre, narrow, visible from the object's own top edge --
+            # exactly the loop-tip's own signature, not a strap candidate.
+            handle_material_candidates.append(
+                {"widthFraction": round(first_width / bbox_w, 4) if bbox_w else 0.0, "centreFraction": round(centre, 4)}
+            )
     straps.sort(key=lambda s: s["centreFraction"])
+    # narrowest near-centre candidate is the most representative of the
+    # loop's own TIP (the widest rows of that same thread are already
+    # picked up by the gap-width profile below as it widens/merges).
+    handle_material = min(handle_material_candidates, key=lambda c: c["widthFraction"]) if handle_material_candidates else None
 
     # The handle is NOT tracked as its own thread: its silhouette splits
     # asymmetrically as it descends (confirmed on the real photos -- one
@@ -240,10 +281,27 @@ def detect_protrusions(record: dict[str, Any]) -> dict[str, Any]:
                 # of body width, gapCentreFraction) per row -- the measured
                 # profile a curve can be traced through, not assumed.
                 "widthProfile": width_profile,
+                # Phase 13 (Task 3): the loop-tip's own measured material
+                # width/position, distinct from widthFraction above (which
+                # is the GAP between the straps, not the handle's own
+                # substance) -- None when no separate near-centre thread was
+                # found (e.g. the handle merges into the gap-closure signal
+                # too quickly to track as its own thread), reported honestly
+                # rather than assumed equal to the gap.
+                "materialWidthFraction": handle_material["widthFraction"] if handle_material else None,
+                "materialCentreFraction": handle_material["centreFraction"] if handle_material else None,
             }
 
     return {
-        "straps": [{"widthFraction": s["widthFraction"], "mergeRowFraction": s["mergeRowFraction"], "centreFraction": s["centreFraction"]} for s in straps],
+        "straps": [
+            {
+                "widthFraction": s["widthFraction"],
+                "mergeRowFraction": s["mergeRowFraction"],
+                "centreFraction": s["centreFraction"],
+                "tipHeightAboveBodyFraction": s["tipHeightAboveBodyFraction"],
+            }
+            for s in straps
+        ],
         "handle": handle,
     }
 
