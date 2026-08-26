@@ -79,17 +79,27 @@ export default function GeneratePage() {
 
     let validated: StageState = "pending";
     let validatedDetail: string | undefined;
+    const reachedValidation = result?.stage === "silhouettes-extracted" || result?.stage === "silhouette-extraction-failed";
     if (status === "working") validated = "active";
-    else if (result?.stage === "views-validated") validated = "done";
+    else if (reachedValidation) validated = "done";
     else if (result?.stage === "views-rejected") {
       validated = "failed";
       const rejected = REQUIRED_VIEW_SLOTS.filter((slot) => result.views[slot] && !result.views[slot]!.admitted);
       validatedDetail = `${rejected.map((slot) => VIEW_LABELS[slot]).join(", ")} rejected -- see details below.`;
     }
 
+    let silhouettes: StageState = "pending";
+    let silhouettesDetail: string | undefined;
+    if (result?.stage === "silhouettes-extracted") silhouettes = "done";
+    else if (result?.stage === "silhouette-extraction-failed") {
+      silhouettes = "failed";
+      silhouettesDetail = result.message;
+    } else if (status === "working") silhouettes = "active";
+
     return [
       { id: "selected", label: "Required views selected", state: selected },
       { id: "validated", label: "Required views validated", state: validated, detail: validatedDetail },
+      { id: "silhouettes", label: "Image silhouettes extracted", state: silhouettes, detail: silhouettesDetail },
     ];
   }, [canBuild, providedRequiredCount, status, result]);
 
@@ -178,12 +188,46 @@ export default function GeneratePage() {
                 </div>
               )}
 
-              {result?.stage === "views-validated" && (
-                <div className="mt-6 border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
-                  <p className="text-[12.5px] leading-relaxed text-[var(--foreground)]">
-                    All required views were probed and admitted ({result.viewsProvided.map((s) => VIEW_LABELS[s]).join(", ")}).
-                  </p>
-                  <p className="mt-2 text-[11.5px] leading-relaxed text-[var(--secondary)]">{result.message}</p>
+              {result?.stage === "silhouette-extraction-failed" && (
+                <div className="mt-6 border border-red-200 bg-red-50 px-4 py-3.5">
+                  <p className="text-[12.5px] font-medium text-red-700">Silhouette extraction failed</p>
+                  <p className="mt-1 text-[12px] leading-relaxed text-red-600">{result.message}</p>
+                </div>
+              )}
+
+              {result?.stage === "silhouettes-extracted" && (
+                <div className="mt-6">
+                  <div className="border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
+                    <p className="text-[12.5px] leading-relaxed text-[var(--foreground)]">
+                      All required views were probed, admitted, and had their silhouettes extracted (
+                      {result.viewsProvided.map((s) => VIEW_LABELS[s]).join(", ")}).
+                    </p>
+                    <p className="mt-2 text-[11.5px] leading-relaxed text-[var(--secondary)]">{result.message}</p>
+                  </div>
+
+                  <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3">
+                    {result.viewsProvided.map((slot) => {
+                      const silhouette = result.views[slot]?.silhouette;
+                      if (!silhouette) return null;
+                      return (
+                        <div key={slot} className="border border-[var(--border)] p-2">
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={`/api/products/generate/preview/${silhouette.previewPath}`}
+                            alt={`${VIEW_LABELS[slot]} silhouette`}
+                            className="aspect-square w-full bg-white object-contain"
+                          />
+                          <p className="mt-1.5 text-[10px] font-medium uppercase tracking-[0.1em] text-[var(--foreground)]">
+                            {VIEW_LABELS[slot]}
+                          </p>
+                          <p className="text-[9.5px] text-[var(--secondary)]">
+                            coverage {(silhouette.foregroundCoverage * 100).toFixed(1)}% · aspect{" "}
+                            {silhouette.aspectRatio.toFixed(2)}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </div>

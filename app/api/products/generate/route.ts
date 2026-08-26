@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
-import type { MultiViewGenerationResult, ViewSlot, ViewValidation } from "@/types/generation";
+import type { MultiViewGenerationResult, ViewSilhouette, ViewSlot, ViewValidation } from "@/types/generation";
 import { ALL_VIEW_SLOTS, REQUIRED_VIEW_SLOTS } from "@/types/generation";
 
 // Dev-only proof-of-concept route. No database, no auth, no queue: a "job"
@@ -14,24 +14,26 @@ import { ALL_VIEW_SLOTS, REQUIRED_VIEW_SLOTS } from "@/types/generation";
 // LEGACY AI PIPELINE — DISABLED: this route used to accept one arbitrary
 // image and hand it to an LLM (lib/product-generation/specAuthoring.ts,
 // now legacy) to author an ObjectSculptSpec. Production reconstruction no
-// longer calls an LLM at all. This is Phase 1 of its deterministic
-// replacement (multi-view ingestion + validation only): it accepts 4-6
-// named-view images (front/back/left/right required, top/bottom optional),
-// runs each through the same vendored deterministic probe/admission
-// scripts as before (per-view, not once), and stores them under a
-// content-derived generationId. It does not yet reconstruct geometry --
-// the silhouette-extraction/alignment/mesh-generation phases haven't been
-// built, so a fully validated view set still ends in an honest
-// "views-validated" result rather than a faked model.
+// longer calls an LLM at all. This is Phase 1 (multi-view ingestion +
+// validation) and Phase 2 (per-view silhouette extraction) of its
+// deterministic replacement: it accepts 4-6 named-view images (front/back/
+// left/right required, top/bottom optional), runs each through the same
+// vendored deterministic probe/admission scripts as before (per-view, not
+// once), then extracts a real foreground-mask silhouette for every
+// admitted view (lib/product-generation/reconstruction/extract_silhouette.py).
+// It does not yet reconstruct geometry -- the view-alignment/mesh-
+// generation phases haven't been built, so a fully processed view set still
+// ends in an honest "silhouettes-extracted" result rather than a faked model.
 
 export const runtime = "nodejs";
 
 const PROJECT_ROOT = path.resolve(process.cwd());
 const VENDOR_ROOT = path.join(PROJECT_ROOT, "lib/product-generation/img2threejs-vendor");
+const RECON_ROOT = path.join(PROJECT_ROOT, "lib/product-generation/reconstruction");
 const GENERATED_ROOT = path.join(PROJECT_ROOT, "generated-products");
 
-function runPython(scriptRelPath: string, args: string[]) {
-  const result = spawnSync("python3", [path.join(VENDOR_ROOT, scriptRelPath), ...args], {
+function runPython(baseDir: string, scriptRelPath: string, args: string[]) {
+  const result = spawnSync("python3", [path.join(baseDir, scriptRelPath), ...args], {
     encoding: "utf-8",
   });
   return { stdout: result.stdout, stderr: result.stderr, status: result.status };
@@ -91,10 +93,12 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
 
   const jobDir = path.join(GENERATED_ROOT, generationId);
   const inputDir = path.join(jobDir, "input");
+  const silhouetteDir = path.join(jobDir, "silhouettes");
   await mkdir(inputDir, { recursive: true });
 
   const views: Partial<Record<ViewSlot, ViewValidation>> = {};
   const admittedHashDigits: string[] = [];
+  const silhouetteFailures: string[] = [];
 
   for (const slot of ALL_VIEW_SLOTS) {
     const entry = provided[slot];
@@ -103,7 +107,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
     const viewPath = path.join(inputDir, `${slot}${extFor(entry.file)}`);
     await writeFile(viewPath, entry.bytes);
 
-    const probe = runPython("forge/stage1_intake/probe_image.py", [viewPath]);
+    const probe = runPython(VENDOR_ROOT, "forge/stage1_intake/probe_image.py", [viewPath]);
     let probeJson: unknown = null;
     try {
       probeJson = JSON.parse(probe.stdout);
@@ -111,7 +115,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       // surfaced as a rejection below via admission failing to decode
     }
 
-    const admission = runPython("forge/stage1_intake/check_reference_admission.py", [
+    const admission = runPython(VENDOR_ROOT, "forge/stage1_intake/check_reference_admission.py", [
       viewPath,
       "--viewpoint",
       slot,
@@ -132,11 +136,51 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       if (digits) admittedHashDigits.push(digits);
     }
 
+    // Phase 2: extract a real silhouette for every admitted view. Admission
+    // already validated this exact image is maskable, so this is expected
+    // to succeed deterministically -- a failure here is a genuine bug, not
+    // a normal rejection path, and is surfaced as such rather than silently
+    // dropped.
+    let silhouette: ViewSilhouette | undefined;
+    if (admitted) {
+      const recordPath = path.join(silhouetteDir, `${slot}.json`);
+      const previewPath = path.join(silhouetteDir, `${slot}.png`);
+      const silhouetteRun = runPython(RECON_ROOT, "extract_silhouette.py", [
+        viewPath,
+        "--slot",
+        slot,
+        "--out",
+        recordPath,
+        "--preview",
+        previewPath,
+        "--json",
+      ]);
+      if (silhouetteRun.status === 0) {
+        try {
+          const record = JSON.parse(silhouetteRun.stdout);
+          silhouette = {
+            foregroundCoverage: record.foregroundCoverage,
+            bbox: record.bbox,
+            bboxNormalized: record.bboxNormalized,
+            centroidNormalized: record.centroidNormalized,
+            aspectRatio: record.aspectRatio,
+            previewPath: path.relative(GENERATED_ROOT, previewPath),
+            recordPath: path.relative(GENERATED_ROOT, recordPath),
+          };
+        } catch {
+          silhouetteFailures.push(`${slot}: silhouette record could not be parsed`);
+        }
+      } else {
+        silhouetteFailures.push(`${slot}: ${silhouetteRun.stderr || silhouetteRun.stdout || "extract_silhouette.py failed"}`);
+      }
+    }
+
     views[slot] = {
       slot,
       admitted,
       reasons: admissionJson?.reasons ?? (admitted ? [] : ["Could not evaluate this image (admission check failed to run)."]),
       probe: probeJson,
+      silhouette,
     };
   }
 
@@ -167,13 +211,24 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
     });
   }
 
+  if (silhouetteFailures.length > 0) {
+    return NextResponse.json({
+      generationId,
+      stage: "silhouette-extraction-failed",
+      message: `Silhouette extraction failed for ${silhouetteFailures.length} view(s): ${silhouetteFailures.join("; ")}`,
+      viewsProvided,
+      viewsRequired: REQUIRED_VIEW_SLOTS,
+      views,
+    });
+  }
+
   return NextResponse.json({
     generationId,
-    stage: "views-validated",
+    stage: "silhouettes-extracted",
     message:
-      "All required views were probed and admitted. The deterministic multi-view reconstruction pipeline " +
-      "(silhouette extraction, view alignment, mesh generation) has not been built yet, so no 3D model can be " +
-      "produced from these views yet.",
+      "All required views were probed, admitted, and had their silhouettes extracted. The deterministic " +
+      "multi-view reconstruction pipeline (view alignment, mesh generation) beyond this has not been built yet, " +
+      "so no 3D model can be produced from these views yet.",
     viewsProvided,
     viewsRequired: REQUIRED_VIEW_SLOTS,
     views,
