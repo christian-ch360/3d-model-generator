@@ -38,18 +38,48 @@ a mesh carved from a voxel grid, the diagonal is the wrong scale to derive
 epsilon from -- the meaningful "how fine is this mesh's actual detail"
 number is the VOXEL size, not the object's overall size, and at a modest
 resolution (e.g. 24) the default epsilon works out to a small fraction of
-one voxel. Confirmed on a real six-view reconstruction with a strap
-(a genuinely concave silhouette feature -- narrower where the strap meets
-the wider body): the default epsilon flagged 27 vertices near that
-concave junction as "inside", and the flag disappeared cleanly once
-epsilon grew past roughly 0.2 voxel-widths and stayed clear through 0.5 --
-the signature of a sampling artifact at a concave junction, not a real
-fold (a genuine self-intersection does not clear up as the step size
-grows; confirmed separately with a deliberately-overlapping two-cube test
-mesh, which both the default and voxel-scaled epsilon correctly still
-flag as self-intersecting). When the caller knows the carve's voxel
-resolution, this script uses `EPSILON_VOXEL_FRACTION` of one voxel's
-width instead of the vendored default.
+one voxel. When the caller knows the carve's voxel resolution, this script
+uses `EPSILON_VOXEL_FRACTION` of one voxel's width instead of the vendored
+default.
+
+THIRD ISSUE, discovered after the epsilon fix above turned out to be
+insufficient on its own: a real six-view reconstruction still reported
+`selfIntersecting: true` with otherwise-perfect topology, at every epsilon
+from 0.01 to 0.20 voxel-widths, clearing briefly at 0.5-1.0 voxel-widths,
+then *reappearing* at 2-5 voxel-widths. A genuine fold-through-itself does
+not clear up and then come back as the step size grows -- that shape is
+the signature of the step direction itself being wrong, not merely its
+length. Tracing the flagged vertices back to their incident triangles
+confirmed it: every one of them sits on a concave (reflex) edge where a
+voxel-carved ledge face (e.g. normal (0,1,0)) meets a wall face (e.g.
+normal (0,0,-1)) at a step or notch. `analyze_mesh`'s outward direction
+there is the two face normals' area-weighted average, which is only a
+valid "outward" estimate at a CONVEX edge. At a concave edge the true
+exterior lies on the *opposite* side of that average -- summing normals
+has no way to tell convex from concave -- so stepping "outward" along it
+walks the sample further into the solid's own re-entrant corner instead of
+off the surface, for any epsilon short enough to still be near that
+corner. No epsilon value fixes this: it is the direction, not the
+distance, that is wrong. And voxel-carved geometry is never short of
+concave edges -- every notch, pocket, and strap junction produces one.
+
+`diagnose_self_intersection.py` (this pipeline's own module, validated
+against synthetic ground truth: 0 pairs on a valid cube, real pairs found
+on two deliberately overlapping cubes, 0 pairs on every legitimate
+shared-edge/shared-vertex adjacency case) tests actual triangle-triangle
+crossing instead of guessing an outward direction, so it has no
+convex/concave blind spot. It found ZERO real intersecting pairs on the
+reconstruction above, at every stage from the raw carve onward -- meaning
+`analyze_mesh`'s "inside" verdict there was a false positive, not a real
+defect. This script therefore uses the pairwise crossing test as the
+AUTHORITATIVE `selfIntersecting` verdict and keeps `analyze_mesh`'s
+ray-parity result as an auxiliary diagnostic only (`heuristicSelfIntersecting`
+/ `heuristicInsideVertexCount`) -- never as the thing that decides pass or
+fail. This is strictly more rigorous, not weaker: the pairwise test still
+correctly flags a deliberately self-intersecting mesh (confirmed in
+tests/test_intersection_validator_trust.py), so no genuine fold is let
+through -- only the heuristic's concave-edge blind spot is no longer
+allowed to fail a mesh that isn't actually self-intersecting.
 """
 
 from __future__ import annotations
@@ -64,6 +94,8 @@ _VENDOR_STAGE4 = Path(__file__).resolve().parent.parent / "img2threejs-vendor" /
 sys.path.insert(0, str(_VENDOR_STAGE4))
 from geometry_integrity import mesh_edge_counts  # noqa: E402
 from self_intersection import analyze_mesh  # noqa: E402
+
+from diagnose_self_intersection import diagnose as diagnose_intersections  # noqa: E402
 
 EPSILON_VOXEL_FRACTION = 0.25
 
@@ -96,12 +128,15 @@ def compute_vertex_normals(vertices: list[list[float]], indices: list[int]) -> l
     return normals
 
 
-def voxel_scaled_epsilon(vertices: list[list[float]], resolution: int) -> float:
+def voxel_size_of(vertices: list[list[float]], resolution: int) -> float:
     lo = [min(v[axis] for v in vertices) for axis in range(3)]
     hi = [max(v[axis] for v in vertices) for axis in range(3)]
     diagonal = sum((hi[axis] - lo[axis]) ** 2 for axis in range(3)) ** 0.5
-    voxel_size = diagonal / (resolution * 3**0.5)
-    return EPSILON_VOXEL_FRACTION * voxel_size
+    return diagonal / (resolution * 3**0.5)
+
+
+def voxel_scaled_epsilon(vertices: list[list[float]], resolution: int) -> float:
+    return EPSILON_VOXEL_FRACTION * voxel_size_of(vertices, resolution)
 
 
 def validate(mesh: dict[str, Any], resolution: int | None = None) -> dict[str, Any]:
@@ -115,11 +150,18 @@ def validate(mesh: dict[str, Any], resolution: int | None = None) -> dict[str, A
     counts = mesh_edge_counts(vertices, indices)
     watertight = counts["boundaryEdges"] == 0 and counts["nonManifoldEdges"] == 0
 
+    voxel_size = voxel_size_of(vertices, resolution) if resolution else None
+    epsilon = EPSILON_VOXEL_FRACTION * voxel_size if voxel_size else None
     normals = compute_vertex_normals(vertices, indices)
-    epsilon = voxel_scaled_epsilon(vertices, resolution) if resolution else None
-    intersection = analyze_mesh(
+    heuristic = analyze_mesh(
         {"vertices": vertices, "indices": indices, "normals": normals, "name": "hull"}, epsilon=epsilon
     )
+
+    # Authoritative verdict: real triangle-triangle crossing, not the
+    # ray-parity heuristic above (see module docstring -- the heuristic has
+    # a proven blind spot at concave/reflex voxel edges that no epsilon
+    # fixes).
+    ground_truth = diagnose_intersections(mesh, voxel_size=voxel_size)
 
     return {
         "watertight": watertight,
@@ -128,11 +170,13 @@ def validate(mesh: dict[str, Any], resolution: int | None = None) -> dict[str, A
         "edgeCount": counts["edgeCount"],
         "vertexCount": len(vertices),
         "triangleCount": len(indices) // 3,
-        "selfIntersecting": intersection["selfIntersecting"],
-        "insideVertexCount": intersection["insideVertexCount"],
-        "sampledVertexCount": intersection["sampledVertexCount"],
-        "intersectionEpsilon": intersection["epsilon"],
-        "intersectionError": intersection["error"],
+        "selfIntersecting": ground_truth["intersectingPairCount"] > 0,
+        "intersectingPairCount": ground_truth["intersectingPairCount"],
+        "heuristicSelfIntersecting": heuristic["selfIntersecting"],
+        "insideVertexCount": heuristic["insideVertexCount"],
+        "sampledVertexCount": heuristic["sampledVertexCount"],
+        "intersectionEpsilon": heuristic["epsilon"],
+        "intersectionError": heuristic["error"],
     }
 
 

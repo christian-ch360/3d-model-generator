@@ -163,7 +163,13 @@ export interface MeshRepairSummary {
  * real topology + self-intersection checks against the repaired hull,
  * using the vendored, unmodified geometry_integrity.mesh_edge_counts and
  * self_intersection.analyze_mesh -- not assumed from visual_hull.py's own
- * "this should be a closed 2-manifold" doc comment. */
+ * "this should be a closed 2-manifold" doc comment.
+ *
+ * `selfIntersecting` is decided by real triangle-triangle crossing
+ * (diagnose_self_intersection.py), not by the ray-parity heuristic below --
+ * the heuristic has a proven blind spot at concave/reflex voxel edges
+ * (every notch/pocket/strap junction produces one) that no epsilon value
+ * fixes. See validate_mesh.py's module docstring for the traced example. */
 export interface MeshValidation {
   watertight: boolean;
   boundaryEdges: number;
@@ -171,7 +177,12 @@ export interface MeshValidation {
   edgeCount: number;
   vertexCount: number;
   triangleCount: number;
+  /** Authoritative verdict: true only if real triangle-triangle crossings were found. */
   selfIntersecting: boolean;
+  /** Number of real intersecting triangle pairs found (the authoritative check). */
+  intersectingPairCount: number;
+  /** The ray-parity heuristic's own (less reliable) verdict -- diagnostic only, never gates pass/fail. */
+  heuristicSelfIntersecting: boolean;
   insideVertexCount: number;
   sampledVertexCount: number;
   /** How far the self-intersection check steps off the surface before
@@ -180,6 +191,7 @@ export interface MeshValidation {
    * diagonal, too coarse for a voxel-carved mesh's concave junctions).
    * See validate_mesh.py's docstring. */
   intersectionEpsilon: number | null;
+  intersectionError: string | null;
 }
 
 /** Phase 6 (part 2) output (lib/product-generation/reconstruction/smooth_mesh.py):

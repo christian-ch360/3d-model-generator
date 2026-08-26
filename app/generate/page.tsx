@@ -416,12 +416,15 @@ export default function GeneratePage() {
                 </div>
               )}
 
-              {result?.meshValidation && (
+              {/* This panel is the "validation passed" indicator, so it must only ever render when the
+                  mesh genuinely passed both checks -- never merely because a meshValidation record
+                  exists, since one exists on the "mesh-invalid" failure response too (with the specific
+                  failing numbers), and showing both panels at once contradicted each other. */}
+              {result?.meshValidation && result.meshValidation.watertight && !result.meshValidation.selfIntersecting && (
                 <div className="mt-4 border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
                   <p className="text-[12.5px] leading-relaxed text-[var(--foreground)]">
-                    Mesh validated: {result.meshValidation.watertight ? "watertight" : "NOT watertight"},{" "}
-                    {result.meshValidation.selfIntersecting ? "self-intersecting" : "no self-intersection"} (
-                    {result.meshValidation.sampledVertexCount} vertices sampled).
+                    Mesh validated: watertight, no self-intersection ({result.meshValidation.sampledVertexCount}{" "}
+                    vertices sampled).
                   </p>
                 </div>
               )}
