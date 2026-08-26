@@ -95,13 +95,24 @@ export interface AlignmentResult {
   warnings: string[];
 }
 
+/** Phase 8: how build_hull_descriptor.py combined an axis's two opposing
+ * views (e.g. front+back) into one mask. It tries all four axis-aligned
+ * transforms of the secondary view and keeps whichever agrees best (by
+ * IoU) with the primary view, rather than assuming a fixed mirroring
+ * convention -- see that script's docstring. `fused: false` means only
+ * one of the two views was available (no opposing view to fuse with). */
+export interface AxisFusionDiagnostic {
+  fused: boolean;
+  secondaryTransform?: "identity" | "flip-h" | "flip-v" | "flip-both";
+  iou?: number;
+}
+
 /** Phase 4 output: a real visual-hull mesh, carved by the vendored,
  * unmodified forge/stage3_build/visual_hull.py from a descriptor this
  * pipeline's own build_hull_descriptor.py assembles out of the Phase 2/3
- * results. Only front/left/top (when provided) are fed into the carve
- * itself -- see build_hull_descriptor.py's docstring for why back/right/
- * bottom stay consistency-only rather than being merged in. The vertices/
- * indices are large and live only in the on-disk `meshPath` record. */
+ * results. Each axis's mask fuses both opposing views when both are
+ * available (see AxisFusionDiagnostic); the vertices/indices are large
+ * and live only in the on-disk `meshPath` record. */
 export interface HullMeshSummary {
   triangleCount: number;
   resolution: number;
@@ -113,6 +124,7 @@ export interface HullMeshSummary {
   limitations: string[];
   /** Path relative to generated-products/ for the full mesh JSON (vertices + indices). */
   meshPath: string;
+  fusion?: Record<string, AxisFusionDiagnostic>;
 }
 
 /** Phase 6 (part 1) output (lib/product-generation/reconstruction/validate_mesh.py):

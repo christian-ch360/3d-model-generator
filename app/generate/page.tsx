@@ -357,6 +357,18 @@ export default function GeneratePage() {
                       ))}
                     </ul>
                   )}
+                  {result.hull.fusion && (
+                    <ul className="mt-2 space-y-0.5 text-[11px] leading-relaxed text-[var(--secondary)]">
+                      {Object.entries(result.hull.fusion).map(([axis, diag]) => (
+                        <li key={axis}>
+                          {axis}:{" "}
+                          {diag.fused
+                            ? `fused opposing views (${diag.secondaryTransform}, IoU ${diag.iou?.toFixed(2)})`
+                            : "single view only, no opposing view to fuse"}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
               )}
 

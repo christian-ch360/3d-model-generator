@@ -8,26 +8,32 @@ Not vendored -- new code. It does no carving itself; it only builds the
 input `carve_visual_hull` already knows how to consume (see that module's
 docstring for the carve algorithm and its documented limitations).
 
-SCOPE, STATED PLAINLY: visual_hull.py's descriptor takes at most one mask
-per world axis (front/side/top -- see VALID_VISUAL_HULL_AXES). This
-pipeline collects four required side views (front/back/left/right) plus
-optional top/bottom, which is one MORE view per axis pair than the hull
-carver accepts. Rather than inventing an unverified mirror-and-merge
-scheme for combining front+back (or left+right) into a single mask --
-which, if the assumed chirality were wrong, would silently corrupt every
-carve with no way to detect it from the data alone -- this first pass uses
-exactly one view per axis:
+SCOPE: visual_hull.py's descriptor takes at most one mask per world axis
+(front/side/top -- see VALID_VISUAL_HULL_AXES). This pipeline collects
+four required side views (front/back/left/right) plus optional top/
+bottom, one MORE view per axis pair than the hull carver accepts. Each
+axis's mask is therefore a FUSION of both opposing views on that axis
+(front+back, left+right, and top+bottom when both are present) rather
+than just picking one and discarding the other.
 
-    front -> "front" axis (world X/Y)
-    left  -> "side"  axis (world Z/Y)
-    top   -> "top"   axis (world X/Z), only if provided
-
-back/right/bottom are not discarded: Phase 3 already used them for
-cross-view consistency checks (frontBackHeightDelta, leftRightHeightDelta,
-topRatioVsDerivedRatioDelta), and that consistency score becomes each
-axis's `confidence` here. Fusing both sides of each axis into a tighter
-single mask is exactly the kind of refinement later phases can add without
-changing this descriptor's shape.
+FUSION METHOD (Phase 8 -- this replaced an earlier version that used only
+front/left/top and left back/right/bottom as consistency-only): combining
+front+back requires knowing how the two photos' horizontal axes relate --
+whoever photographed "back" was standing on the opposite side and facing
+the opposite direction, so if the shots aren't both taken with a
+consistent "which way is the object's own +X" convention, naively
+overlaying them mirrors the silhouette wrong and produces a corrupted
+fusion with no obvious symptom other than a worse carve. Rather than
+hard-coding an assumed convention that could be silently wrong, this
+tries all four candidate transforms of the secondary view (identity,
+horizontal flip, vertical flip, both) and keeps whichever one has the
+highest IoU (intersection over union) against the primary view's own
+mask -- i.e., it empirically finds the alignment that makes the two
+photos agree, rather than assuming one. The fused mask is the
+(transform-corrected) AND of both views: a true silhouette point must
+appear as foreground in both, and disagreement is treated as segmentation
+noise, not signal (this mirrors carve_visual_hull's own semantics of
+ANDing every supplied view together).
 
 Each contributing view's mask is built by cropping its Phase 2 mask grid
 to its own bounding box (already computed) and resampling that crop to a
@@ -52,8 +58,10 @@ MASK_SIZE = 48
 HULL_RESOLUTION = 24
 DEFAULT_CONFIDENCE = 0.7
 
+BoolGrid = list[list[bool]]
 
-def crop_and_resample_mask(record: dict[str, Any], mask_size: int) -> list[str]:
+
+def crop_and_resample_bool_grid(record: dict[str, Any], mask_size: int) -> BoolGrid:
     grid_info = record["grid"]
     grid_w, grid_h = grid_info["width"], grid_info["height"]
     grid = unpack_bits(grid_info["data"], grid_w, grid_h)
@@ -64,15 +72,64 @@ def crop_and_resample_mask(record: dict[str, Any], mask_size: int) -> list[str]:
     crop_w = max(1, int(bbox["width"] * grid_w))
     crop_h = max(1, int(bbox["height"] * grid_h))
 
-    rows: list[str] = []
+    out: BoolGrid = []
     for out_y in range(mask_size):
         source_y = min(grid_h - 1, y0 + int((out_y + 0.5) * crop_h / mask_size))
-        chars = []
+        row: list[bool] = []
         for out_x in range(mask_size):
             source_x = min(grid_w - 1, x0 + int((out_x + 0.5) * crop_w / mask_size))
-            chars.append("1" if grid[source_y][source_x] else "0")
-        rows.append("".join(chars))
-    return rows
+            row.append(grid[source_y][source_x])
+        out.append(row)
+    return out
+
+
+def grid_to_rows(grid: BoolGrid) -> list[str]:
+    return ["".join("1" if v else "0" for v in row) for row in grid]
+
+
+def flip_h(grid: BoolGrid) -> BoolGrid:
+    return [list(reversed(row)) for row in grid]
+
+
+def flip_v(grid: BoolGrid) -> BoolGrid:
+    return list(reversed(grid))
+
+
+def iou(a: BoolGrid, b: BoolGrid) -> float:
+    intersection = 0
+    union = 0
+    for row_a, row_b in zip(a, b):
+        for va, vb in zip(row_a, row_b):
+            if va or vb:
+                union += 1
+                if va and vb:
+                    intersection += 1
+    return intersection / union if union else 0.0
+
+
+def fuse_opposing(primary: BoolGrid, secondary: BoolGrid) -> tuple[BoolGrid, str, float]:
+    """Find whichever of the four axis-aligned transforms of `secondary`
+    best agrees (by IoU) with `primary`, then AND them together. Returns
+    (fused_grid, transform_name, achieved_iou) so the caller can report
+    which alignment was picked and how well the two views actually agreed
+    -- a low IoU even at the best transform is itself useful information
+    (inconsistent framing, or a genuinely asymmetric object)."""
+    candidates: dict[str, BoolGrid] = {
+        "identity": secondary,
+        "flip-h": flip_h(secondary),
+        "flip-v": flip_v(secondary),
+        "flip-both": flip_h(flip_v(secondary)),
+    }
+    best_name = "identity"
+    best_grid = candidates["identity"]
+    best_iou = -1.0
+    for name, candidate in candidates.items():
+        score = iou(primary, candidate)
+        if score > best_iou:
+            best_name, best_grid, best_iou = name, candidate, score
+
+    fused = [[a and b for a, b in zip(row_a, row_b)] for row_a, row_b in zip(primary, best_grid)]
+    return fused, best_name, round(best_iou, 4)
 
 
 def confidence_from_delta(delta: float | None) -> float:
@@ -81,41 +138,69 @@ def confidence_from_delta(delta: float | None) -> float:
     return round(max(0.0, 1.0 - min(1.0, delta * 2)), 4)
 
 
+def axis_grid(
+    primary: dict[str, Any] | None,
+    secondary: dict[str, Any] | None,
+    mask_size: int,
+) -> tuple[BoolGrid | None, dict[str, Any]]:
+    """Build one axis's mask from its primary view and (if present) its
+    opposing secondary view, fusing them when both exist. Falls back to
+    the secondary alone (no fusion possible) if only it was provided."""
+    if primary is None and secondary is None:
+        return None, {"fused": False}
+    if primary is not None and secondary is not None:
+        primary_grid = crop_and_resample_bool_grid(primary, mask_size)
+        secondary_grid = crop_and_resample_bool_grid(secondary, mask_size)
+        fused, transform, score = fuse_opposing(primary_grid, secondary_grid)
+        return fused, {"fused": True, "secondaryTransform": transform, "iou": score}
+    single = primary if primary is not None else secondary
+    return crop_and_resample_bool_grid(single, mask_size), {"fused": False}
+
+
 def build_descriptor(
     front: dict[str, Any],
+    back: dict[str, Any] | None,
     left: dict[str, Any],
+    right: dict[str, Any] | None,
     top: dict[str, Any] | None,
+    bottom: dict[str, Any] | None,
     dimensions: dict[str, Any],
     consistency: dict[str, float],
     mask_size: int,
     resolution: int,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, Any]]:
     half_w = dimensions["width"] / 2
     half_h = dimensions["height"] / 2
     half_d = dimensions["depth"] / 2
+
+    front_grid, front_fusion = axis_grid(front, back, mask_size)
+    side_grid, side_fusion = axis_grid(left, right, mask_size)
+    top_grid, top_fusion = axis_grid(top, bottom, mask_size)
 
     views = [
         {
             "axis": "front",
             "confidence": confidence_from_delta(consistency.get("frontBackHeightDelta")),
-            "mask": crop_and_resample_mask(front, mask_size),
+            "mask": grid_to_rows(front_grid),
         },
         {
             "axis": "side",
             "confidence": confidence_from_delta(consistency.get("leftRightHeightDelta")),
-            "mask": crop_and_resample_mask(left, mask_size),
+            "mask": grid_to_rows(side_grid),
         },
     ]
-    if top is not None:
+    fusion = {"front": front_fusion, "side": side_fusion}
+    if top_grid is not None:
         views.append(
             {
                 "axis": "top",
                 "confidence": confidence_from_delta(consistency.get("topRatioVsDerivedRatioDelta")),
-                "mask": crop_and_resample_mask(top, mask_size),
+                "mask": grid_to_rows(top_grid),
             }
         )
+        fusion["top"] = top_fusion
 
-    return {
+    descriptor = {
         "projection": "orthographic",
         "boundsSpace": "component-local",
         "bounds": {"min": [-half_w, -half_h, -half_d], "max": [half_w, half_h, half_d]},
@@ -123,29 +208,39 @@ def build_descriptor(
         "triangleBudget": resolution**3 * 12,
         "views": views,
     }
+    return descriptor, fusion
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--front", type=Path, required=True, help="Phase 2 silhouette JSON for the front view")
+    parser.add_argument("--back", type=Path, default=None, help="Phase 2 silhouette JSON for the back view, if provided")
     parser.add_argument("--left", type=Path, required=True, help="Phase 2 silhouette JSON for the left view")
+    parser.add_argument("--right", type=Path, default=None, help="Phase 2 silhouette JSON for the right view, if provided")
     parser.add_argument("--top", type=Path, default=None, help="Phase 2 silhouette JSON for the top view, if provided")
+    parser.add_argument("--bottom", type=Path, default=None, help="Phase 2 silhouette JSON for the bottom view, if provided")
     parser.add_argument("--alignment", type=Path, required=True, help="Phase 3 alignment.json")
     parser.add_argument("--mask-size", type=int, default=MASK_SIZE)
     parser.add_argument("--resolution", type=int, default=HULL_RESOLUTION)
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--out", type=Path, required=True, help="path to write the pure visualHull descriptor JSON")
+    parser.add_argument("--json", action="store_true", help="print {descriptor, fusion} to stdout")
     args = parser.parse_args(argv)
 
     try:
         front = json.loads(args.front.read_text())
+        back = json.loads(args.back.read_text()) if args.back else None
         left = json.loads(args.left.read_text())
+        right = json.loads(args.right.read_text()) if args.right else None
         top = json.loads(args.top.read_text()) if args.top else None
+        bottom = json.loads(args.bottom.read_text()) if args.bottom else None
         alignment = json.loads(args.alignment.read_text())
-        descriptor = build_descriptor(
+        descriptor, fusion = build_descriptor(
             front,
+            back,
             left,
+            right,
             top,
+            bottom,
             alignment["dimensions"],
             alignment["consistency"],
             args.mask_size,
@@ -155,11 +250,14 @@ def main(argv: list[str]) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    # The descriptor written to --out must stay exactly the shape
+    # validate_visual_hull_descriptor accepts -- fusion diagnostics live
+    # only in the --json stdout payload, never in this file.
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(descriptor, indent=2, ensure_ascii=False))
 
     if args.json:
-        print(json.dumps(descriptor, ensure_ascii=False))
+        print(json.dumps({"descriptor": descriptor, "fusion": fusion}, ensure_ascii=False))
 
     return 0
 

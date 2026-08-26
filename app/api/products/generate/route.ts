@@ -5,6 +5,7 @@ import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
 import type {
   AlignmentResult,
+  AxisFusionDiagnostic,
   ComponentCandidate,
   HullMeshSummary,
   MeshSmoothingSummary,
@@ -32,10 +33,11 @@ import { ALL_VIEW_SLOTS, REQUIRED_VIEW_SLOTS } from "@/types/generation";
 // once), extracts a real foreground-mask silhouette for every admitted
 // view (lib/product-generation/reconstruction/extract_silhouette.py),
 // combines those into estimated relative object dimensions
-// (lib/product-generation/reconstruction/align_views.py), carves a real
-// visual-hull mesh from front/left/top (lib/product-generation/
-// reconstruction/build_hull_descriptor.py feeding the vendored, unmodified
-// forge/stage3_build/visual_hull.py), flags unlabeled structural
+// (lib/product-generation/reconstruction/align_views.py), fuses each pair
+// of opposing views (front+back, left+right, top+bottom) into a tighter
+// per-axis mask and carves a real visual-hull mesh from the result
+// (lib/product-generation/reconstruction/build_hull_descriptor.py feeding
+// the vendored, unmodified forge/stage3_build/visual_hull.py), flags unlabeled structural
 // protrusions per view via morphological opening
 // (lib/product-generation/reconstruction/detect_components.py), then
 // validates the carved mesh's topology and self-intersection (lib/
@@ -327,10 +329,13 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
     });
   }
 
-  // Phase 4: carve a real visual-hull mesh. Only front/left/top feed the
-  // carve itself (see build_hull_descriptor.py's docstring for why); those
-  // three are guaranteed to have silhouette records whenever front/left do
-  // (required) and top does when the caller provided it.
+  // Phase 4: carve a real visual-hull mesh. front+back and left+right are
+  // fused into each axis's mask (auto-detecting whichever mirror/flip of
+  // the secondary view best agrees with the primary, rather than assuming
+  // a chirality convention -- see build_hull_descriptor.py's docstring);
+  // top+bottom fuse the same way when both are provided. front/back/left/
+  // right are all required views, guaranteed to have silhouette records
+  // here; top/bottom are passed only when provided and admitted.
   const hullDir = path.join(jobDir, "hull");
   const descriptorPath = path.join(hullDir, "descriptor.json");
   const meshPath = path.join(hullDir, "mesh.json");
@@ -338,22 +343,37 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
   const descriptorArgs = [
     "--front",
     silhouetteRecordAbsPaths.front!,
+    "--back",
+    silhouetteRecordAbsPaths.back!,
     "--left",
     silhouetteRecordAbsPaths.left!,
+    "--right",
+    silhouetteRecordAbsPaths.right!,
     "--alignment",
     alignmentPath,
     "--out",
     descriptorPath,
   ];
   if (silhouetteRecordAbsPaths.top) descriptorArgs.push("--top", silhouetteRecordAbsPaths.top);
+  if (silhouetteRecordAbsPaths.bottom) descriptorArgs.push("--bottom", silhouetteRecordAbsPaths.bottom);
+  descriptorArgs.push("--json");
 
   const descriptorRun = runPython(RECON_ROOT, "build_hull_descriptor.py", descriptorArgs);
 
   let hull: HullMeshSummary | undefined;
   let hullError: string | undefined;
+  let fusion: Record<string, AxisFusionDiagnostic> | undefined;
   if (descriptorRun.status !== 0) {
     hullError = `descriptor build failed: ${descriptorRun.stderr || descriptorRun.stdout || "build_hull_descriptor.py failed"}`;
   } else {
+    try {
+      fusion = JSON.parse(descriptorRun.stdout).fusion;
+    } catch {
+      hullError = "descriptor build output could not be parsed";
+    }
+  }
+
+  if (!hullError) {
     const carveRun = runPython(VENDOR_ROOT, "forge/stage3_build/visual_hull.py", [descriptorPath, "--out", meshPath, "--json"]);
     if (carveRun.status === 0) {
       try {
@@ -368,6 +388,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
           unconstrainedAxes: mesh.unconstrainedAxes,
           limitations: mesh.limitations,
           meshPath: path.relative(GENERATED_ROOT, meshPath),
+          fusion,
         };
       } catch {
         hullError = "hull mesh record could not be parsed";
