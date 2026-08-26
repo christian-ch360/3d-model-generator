@@ -1,26 +1,97 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --background: #f7f6f3;
+  --panel-bg: #fbfaf8;
+  --viewer-bg: #f2efe9;
+  --foreground: #111111;
+  --secondary: #777777;
+  --border: #e5e2dc;
 }
 
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --font-sans: var(--font-inter);
+  --font-display: var(--font-fraunces);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+@font-face {
+  font-family: "Monogram Classic";
+  src: url("/fonts/playfair-display.ttf") format("truetype");
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Monogram Modern";
+  src: url("/fonts/jost.ttf") format("truetype");
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Monogram Script";
+  src: url("/fonts/pinyon-script.ttf") format("truetype");
+  font-display: swap;
+}
+
+:root {
+  --font-monogram-classic: "Monogram Classic", serif;
+  --font-monogram-modern: "Monogram Modern", sans-serif;
+  --font-monogram-script: "Monogram Script", cursive;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
 }
 
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  font-family: var(--font-sans), ui-sans-serif, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  overscroll-behavior-y: none;
+}
+
+::selection {
+  background: var(--foreground);
+  color: var(--background);
+}
+
+/* Slim, unobtrusive scrollbars for internal panel scrolling. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 999px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media print {
+  html,
+  body {
+    background: #ffffff !important;
+  }
 }

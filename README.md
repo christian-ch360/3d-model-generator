@@ -1,36 +1,74 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# TOTE&CARRY — 3D Product Customizer
 
-## Getting Started
+A premium, real-time 3D bag configurator built as a reusable **customization
+engine** that any TOTE&CARRY product can plug into. The engine currently
+ships one product — the Signature Tote — as its reference implementation;
+adding another bag means authoring its config and geometry, not touching the
+engine.
 
-First, run the development server:
+## Running locally
 
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open [http://localhost:3000](http://localhost:3000).
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Stack
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+Next.js (App Router) · TypeScript · React Three Fiber · Three.js · Drei · Tailwind CSS
 
-## Learn More
+## Architecture
 
-To learn more about Next.js, take a look at the following resources:
+**The engine is product-agnostic.** A product declares a list of
+`CustomizationArea`s (material, color, hardware, style — each with its own
+options); the panel, viewer, design summary, and print sheet all render from
+that list instead of hardcoding a product's shape.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+- `types/configurator.ts` — the shared domain types: `ProductConfig`,
+  `CustomizationArea` (the discriminated union that drives the panel),
+  `ProductConfiguration` (the live area-id → option-id selection state).
+- `config/products/` — the product catalog. Each file (`signatureTote.ts`, ...)
+  is one product's full definition — materials, colors, hardware, camera
+  framing, dimensions, price; `index.ts` is the registry a new product joins.
+- `lib/` — pure logic: resolving a configuration into render data
+  (`configuration.ts`), deterministic design IDs (`designId.ts`), shareable
+  JSON (`exportDesign.ts`), the procedural PBR material factory
+  (`materials.ts`), and geometry helpers shared by every product
+  (`geometryUtils.ts` — pillow-bulge panels, edge tinting, and a
+  twist-stable ribbon sweep for straps/handles).
+- `components/products/` — per-product 3D geometry.
+  - `ProductModel.tsx` is the single seam the rest of the app depends on: it
+    resolves a product id to either its procedural implementation or a real
+    GLTF asset (`GLTFProductModel.tsx`) via `product.modelType`. Neither the
+    viewer nor the panel know or care which is mounted.
+  - `signature-tote/` holds that product's specific parts (`Body`, `Handles`,
+    `Strap`, `Hardware`, `Zipper`) and its assembly (`SignatureToteModel.tsx`)
+    — the only file that knows this product's own area ids.
+  - `shared/` holds what's truly generic across any bag: `Stitching`
+    (instanced stitch marks along any curve), `Monogram`, and the shared
+    ground-plane constant every product rests on.
+- `components/configurator/` — the UI shell: the viewer, the guided
+  customization accordion (rendered from `product.customization`), the
+  product switcher, the design summary (with a display-only price and
+  "Add to Cart" — there is no real cart behind it), and the print sheet.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+### Adding a new product
 
-## Deploy on Vercel
+1. Author a `ProductConfig` in `config/products/<id>.ts` — its
+   `customization` areas, camera framing, dimensions, price.
+2. Register it in `config/products/index.ts`.
+3. Build its geometry in `components/products/<id>/`, reusing
+   `lib/geometryUtils.ts`, `lib/materials.ts`, and
+   `components/products/shared/*` — and register the assembly component in
+   `components/products/ProductModel.tsx`.
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+Nothing else changes.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## What this is not
+
+There's no checkout, payments, real cart, accounts, CMS, or backend. Price
+and "Add to Cart" are display-only, in the same simulated spirit as
+Share/Download. The goal is a single, excellent product-configuration
+experience — everything else is out of scope.

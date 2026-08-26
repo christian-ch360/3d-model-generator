@@ -1,0 +1,27 @@
+{
+  "jobId": "backpack-recon-test",
+  "productName": "Statement Backpack Reconstruction",
+  "sourceImageSha256": "9774bc1b488396a05f6f25835c37350e3f592a87ec4d0e9e2eb4b8fff16b52ff",
+  "sourceImageNote": "Synthetic flat-diagram proxy image (front-facing silhouette drawn to match the real Statement Backpack's known construction: body/flap seam, handle loop, straps, vertical zipper, hanging tag), generated for this MVP because no on-disk file of the real product photo exists in this environment — it only ever arrived as inline chat content. Not the real product photo.",
+  "pipeline": {
+    "probeImage": "pass",
+    "referenceAdmission": "admitted",
+    "preSpecAssessment": "generated (forge/stage2_spec/new_pre_spec_assessment.py)",
+    "specAuthoring": "hand-authored by the driving agent (Claude Code, this session) from the source image and known product construction -- componentTree, materials, featureReviewTargets, detailInventory, lookDevTargets, lightingFromPhoto",
+    "specValidation": "PASS (forge/stage2_spec/validate_sculpt_spec.py --strict-quality, zero errors, zero warnings)",
+    "codeGeneration": "forge/stage3_build/generate_threejs_factory.py, pass-id: blockout (deterministic, zero LLM calls)",
+    "browserRender": "not yet captured -- MVP stopped after first successful compile+mount, per explicit scope instruction",
+    "visualComparisonPasses": 0
+  },
+  "componentTree": ["root (body, macro)", "flap (macro)", "handle (meso)", "strapLeft (meso)", "strapRight (meso)"],
+  "materials": ["base (leather-class fabric)", "hardware (plated metal, unused by any component in this pass)"],
+  "fidelityTier": "blockout",
+  "factoryExport": "createStatementBackpackReconstructionModel(options: ProceduralModelOptions = {}): THREE.Group",
+  "knownLimitations": [
+    "Only the blockout pass was generated -- structural/form/material/surface/lighting/interaction/optimization passes were not run, per the explicit instruction to stop after the first successful end-to-end generation.",
+    "At the blockout pass, every component is an UNSCALED 1x1x1 box -- the spec's authored `dimensions` (width/height/depth per component) are metadata for a later structural pass to apply, not yet applied to the geometry. The five components are correctly positioned relative to each other but each is a full-size unit cube, so the assembly currently looks like stacked/overlapping blocks rather than a proportioned bag. This was discovered by inspecting the generated model.ts directly (every `.scale.set(1, 1, 1)` and `BoxGeometry(1, 1, 1, ...)`), not assumed.",
+    "The viewer camera in config/products/generatedBackpackRecon.ts is tuned for this oversized unit-cube bounding box specifically -- it will need retuning once a later pass applies real proportions.",
+    "The 'hardware' material was authored but never assigned to a component -- no small hardware parts (zipper pull, rivets) were modeled as separate geometry in this pass.",
+    "No comparison sheet / append_review cycle was run -- this is a single-pass proof that the mechanical chain (image -> spec -> validated spec -> compiled TypeScript -> mountable THREE.Group) works, not a fidelity-reviewed reconstruction."
+  ]
+}

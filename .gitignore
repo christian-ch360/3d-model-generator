@@ -39,3 +39,12 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+.tmp-typecheck-*
+
+# claude code runtime state (not project config)
+.claude/scheduled_tasks.lock
+
+# python bytecode cache from running vendored img2threejs scripts locally
+__pycache__/
+*.pyc
+lib/product-generation/img2threejs-vendor/.cache/
