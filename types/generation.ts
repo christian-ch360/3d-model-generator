@@ -107,12 +107,18 @@ export interface AxisFusionDiagnostic {
   iou?: number;
 }
 
-/** Phase 4 output: a real visual-hull mesh, carved by the vendored,
- * unmodified forge/stage3_build/visual_hull.py from a descriptor this
- * pipeline's own build_hull_descriptor.py assembles out of the Phase 2/3
- * results. Each axis's mask fuses both opposing views when both are
- * available (see AxisFusionDiagnostic); the vertices/indices are large
- * and live only in the on-disk `meshPath` record. */
+/** Phase 4 output: a real visual-hull mesh, carved by
+ * lib/product-generation/reconstruction/carve_hull.py from a descriptor
+ * build_hull_descriptor.py assembles out of the Phase 2/3 results.
+ * carve_hull.py reuses the vendored, unmodified forge/stage3_build/
+ * visual_hull.py for descriptor validation, per-view sampling, and the
+ * boundary-surface mesher itself -- it only adds one step, resolving
+ * voxels that touch only diagonally (see its docstring for why that's a
+ * real topology defect a real product's irregular silhouette can produce,
+ * and why the fix has to happen before meshing rather than after). Each
+ * axis's mask fuses both opposing views when both are available (see
+ * AxisFusionDiagnostic); the vertices/indices are large and live only in
+ * the on-disk `meshPath` record. */
 export interface HullMeshSummary {
   triangleCount: number;
   resolution: number;
@@ -122,14 +128,40 @@ export interface HullMeshSummary {
   viewAxes: string[];
   unconstrainedAxes: string[];
   limitations: string[];
+  /** How many diagonally-touching voxel pairs carve_hull.py bridged to
+   * prevent a non-manifold mesh. 0 is the common case; the module
+   * docstring explains why this can be non-zero for an irregular real
+   * silhouette. */
+  diagonalAmbiguitiesResolved: number;
   /** Path relative to generated-products/ for the full mesh JSON (vertices + indices). */
   meshPath: string;
   fusion?: Record<string, AxisFusionDiagnostic>;
 }
 
+/** Phase 6 (part 0) output (lib/product-generation/reconstruction/repair_mesh.py):
+ * ordinary mesh hygiene (weld, drop degenerate/duplicate faces, fix
+ * winding) run on the raw carve before validation. Does NOT repair non-
+ * manifold edges -- see that script's docstring for why a post-mesh
+ * repair can't, and why that fix lives in carve_hull.py instead.
+ * `nonManifoldEdgesObserved` is an observability check: it should always
+ * be 0 by the time a mesh reaches this stage, and non-zero here means the
+ * upstream fix has a gap that Phase 6 validation will go on to report. */
+export interface MeshRepairSummary {
+  degenerateTrianglesRemoved: number;
+  duplicateFacesRemoved: number;
+  nonManifoldEdgesObserved: number;
+  windingFlips: number;
+  triangleCountBefore: number;
+  triangleCountAfter: number;
+  vertexCountBefore: number;
+  vertexCountAfter: number;
+  /** Path relative to generated-products/ for the repaired mesh JSON (vertices + indices). */
+  repairedMeshPath: string;
+}
+
 /** Phase 6 (part 1) output (lib/product-generation/reconstruction/validate_mesh.py):
- * real topology + self-intersection checks against the carved hull, using
- * the vendored, unmodified geometry_integrity.mesh_edge_counts and
+ * real topology + self-intersection checks against the repaired hull,
+ * using the vendored, unmodified geometry_integrity.mesh_edge_counts and
  * self_intersection.analyze_mesh -- not assumed from visual_hull.py's own
  * "this should be a closed 2-manifold" doc comment. */
 export interface MeshValidation {
@@ -142,6 +174,12 @@ export interface MeshValidation {
   selfIntersecting: boolean;
   insideVertexCount: number;
   sampledVertexCount: number;
+  /** How far the self-intersection check steps off the surface before
+   * testing inside/outside -- scaled to the carve's own voxel size when
+   * known, not the vendored default (a fraction of the whole mesh's
+   * diagonal, too coarse for a voxel-carved mesh's concave junctions).
+   * See validate_mesh.py's docstring. */
+  intersectionEpsilon: number | null;
 }
 
 /** Phase 6 (part 2) output (lib/product-generation/reconstruction/smooth_mesh.py):
@@ -163,10 +201,11 @@ export type MultiViewGenerationStage =
   | "alignment-failed" // view alignment / dimension estimation crashed unexpectedly
   | "hull-carve-failed" // descriptor building or visual-hull carving crashed unexpectedly
   | "component-detection-failed" // structural component candidate detection crashed unexpectedly
+  | "mesh-repair-failed" // the mesh-hygiene script itself crashed unexpectedly
   | "mesh-validation-failed" // the validation script itself crashed unexpectedly
   | "mesh-invalid" // validation ran, but the carved mesh is not watertight and/or is self-intersecting -- a real geometry defect, not a script crash
   | "smoothing-failed" // mesh smoothing crashed unexpectedly
-  | "mesh-smoothed"; // every required (and any provided optional) view was processed all the way through silhouette extraction, alignment, visual-hull carving, structural component candidate detection, mesh validation, AND smoothing -- Three.js viewer integration isn't built yet
+  | "mesh-smoothed"; // every required (and any provided optional) view was processed all the way through silhouette extraction, alignment, visual-hull carving, structural component candidate detection, mesh repair, mesh validation, AND smoothing -- Three.js viewer integration isn't built yet
 
 export interface MultiViewGenerationResult {
   /** Stable id derived from the content of every provided view, in a fixed
@@ -182,6 +221,8 @@ export interface MultiViewGenerationResult {
   alignment?: AlignmentResult;
   /** Present once Phase 4 has run successfully. */
   hull?: HullMeshSummary;
+  /** Present once Phase 6 (part 0) has run successfully. */
+  meshRepair?: MeshRepairSummary;
   /** Present once Phase 6 (part 1) has run (whether or not the mesh turned out valid). */
   meshValidation?: MeshValidation;
   /** Present once Phase 6 (part 2) has run successfully -- only reached when meshValidation.watertight && !selfIntersecting. */

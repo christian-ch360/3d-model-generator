@@ -41,6 +41,28 @@ Method:
   5. Disagreements that matter are surfaced as warnings, not hidden:
      front vs back height, left vs right height, and (if top/bottom given)
      the top view's own width:depth ratio vs the one derived in step 3.
+
+TWO DIFFERENT WARNING THRESHOLDS, AND WHY: front-vs-back and left-vs-right
+height checks compare the SAME real dimension (the object's height) as
+seen by two different views of a photo shoot that's supposed to be
+consistently framed -- a strong assumption that should hold tightly, so
+it's held to a strict threshold. The top/bottom ratio check is a
+structurally different, inherently noisier comparison: it compares the
+top (or bottom) SURFACE's own outline against a footprint DERIVED from
+the front/left/right/back views' mid-body cross-section -- for anything
+that isn't a plain rectangular box, those two are legitimately different
+shapes, not just the same shape measured twice. Confirmed directly: a
+synthetic test with a rectangular body and a rounded/tapered top (no
+photography imperfection at all -- pixel-perfect orthographic renders)
+produced a 34% ratio disagreement from geometry alone, in the same range
+real product photography of an actual (non-cuboid) bag produced. Real
+top-down photography adds its own noise on top of that (a phone held
+above an object is a perspective projection, not a true orthographic one,
+so off-center or non-level framing distorts the apparent ratio further).
+The footprint threshold is set higher than the height-consistency
+threshold for exactly this reason -- not to silence the warning, but
+because a lower bar would fire on ordinary, non-cuboid product shapes
+that have nothing wrong with them.
 """
 
 from __future__ import annotations
@@ -51,7 +73,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-DISAGREEMENT_WARNING_THRESHOLD = 0.15  # relative difference; see docstring
+HEIGHT_CONSISTENCY_WARNING_THRESHOLD = 0.15  # relative difference; front-vs-back, left-vs-right (see docstring)
+FOOTPRINT_RATIO_WARNING_THRESHOLD = 0.35  # relative difference; top/bottom ratio vs derived ratio (see docstring)
 
 
 def relative_delta(a: float, b: float) -> float:
@@ -96,12 +119,12 @@ def align(records: dict[str, dict[str, Any]]) -> dict[str, Any]:
 
     front_back_delta = relative_delta(side_heights["front"], side_heights["back"])
     left_right_delta = relative_delta(side_heights["left"], side_heights["right"])
-    if front_back_delta > DISAGREEMENT_WARNING_THRESHOLD:
+    if front_back_delta > HEIGHT_CONSISTENCY_WARNING_THRESHOLD:
         warnings.append(
             f"front and back views disagree on the object's height by {front_back_delta:.0%} "
             "(as a fraction of each photo's own frame) -- the shots may not be framed consistently."
         )
-    if left_right_delta > DISAGREEMENT_WARNING_THRESHOLD:
+    if left_right_delta > HEIGHT_CONSISTENCY_WARNING_THRESHOLD:
         warnings.append(
             f"left and right views disagree on the object's height by {left_right_delta:.0%} "
             "(as a fraction of each photo's own frame) -- the shots may not be framed consistently."
@@ -128,10 +151,13 @@ def align(records: dict[str, dict[str, Any]]) -> dict[str, Any]:
         ratio_delta = relative_delta(top_ratio, derived_ratio)
         per_view[slot] = {"widthDepthRatio": round(top_ratio, 4)}
         consistency[f"{slot}RatioVsDerivedRatioDelta"] = round(ratio_delta, 4)
-        if ratio_delta > DISAGREEMENT_WARNING_THRESHOLD:
+        if ratio_delta > FOOTPRINT_RATIO_WARNING_THRESHOLD:
             warnings.append(
                 f"the {slot} view's width:depth ratio disagrees with the ratio derived from front/left/right/back "
-                f"by {ratio_delta:.0%} -- treat the estimated footprint shape as approximate."
+                f"by {ratio_delta:.0%}. For a non-cuboid object this can reflect real shape variation between the "
+                f"{slot} surface and the body's mid-height cross-section (a tapered or rounded top/bottom will "
+                "naturally disagree with the main body's footprint) rather than inconsistent photography -- treat "
+                "the estimated footprint shape as an approximation, not a defect to fix."
             )
 
     largest = max(width_raw, height_raw, depth_raw, 1e-9)

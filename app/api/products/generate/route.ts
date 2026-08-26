@@ -8,6 +8,7 @@ import type {
   AxisFusionDiagnostic,
   ComponentCandidate,
   HullMeshSummary,
+  MeshRepairSummary,
   MeshSmoothingSummary,
   MeshValidation,
   MultiViewGenerationResult,
@@ -37,13 +38,16 @@ import { ALL_VIEW_SLOTS, REQUIRED_VIEW_SLOTS } from "@/types/generation";
 // of opposing views (front+back, left+right, top+bottom) into a tighter
 // per-axis mask and carves a real visual-hull mesh from the result
 // (lib/product-generation/reconstruction/build_hull_descriptor.py feeding
-// the vendored, unmodified forge/stage3_build/visual_hull.py), flags unlabeled structural
-// protrusions per view via morphological opening
-// (lib/product-generation/reconstruction/detect_components.py), then
-// validates the carved mesh's topology and self-intersection (lib/
-// product-generation/reconstruction/validate_mesh.py, wrapping the
-// vendored geometry_integrity/self_intersection modules) and smooths it
-// (lib/product-generation/reconstruction/smooth_mesh.py). The resulting
+// carve_hull.py, which reuses the vendored, unmodified forge/stage3_build/
+// visual_hull.py for descriptor validation/sampling/meshing but adds a
+// fix for diagonally-touching voxels -- see that script's docstring),
+// flags unlabeled structural protrusions per view via morphological
+// opening (lib/product-generation/reconstruction/detect_components.py),
+// runs ordinary mesh hygiene (lib/product-generation/reconstruction/
+// repair_mesh.py), then validates the repaired mesh's topology and self-
+// intersection (lib/product-generation/reconstruction/validate_mesh.py,
+// wrapping the vendored geometry_integrity/self_intersection modules) and
+// smooths it (lib/product-generation/reconstruction/smooth_mesh.py). The resulting
 // mesh is real, on-disk vertex/index data -- app/generate/page.tsx's
 // HullMeshViewer loads it directly into a THREE.BufferGeometry, no
 // codegen/eval step needed (contrast the legacy pipeline's
@@ -374,7 +378,11 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
   }
 
   if (!hullError) {
-    const carveRun = runPython(VENDOR_ROOT, "forge/stage3_build/visual_hull.py", [descriptorPath, "--out", meshPath, "--json"]);
+    // carve_hull.py reuses the vendored visual_hull.py for descriptor
+    // validation, per-view sampling, and the boundary-surface mesher
+    // itself -- it only adds the diagonal-voxel-adjacency fix (see its
+    // docstring) between computing occupancy and meshing it.
+    const carveRun = runPython(RECON_ROOT, "carve_hull.py", [descriptorPath, "--out", meshPath, "--json"]);
     if (carveRun.status === 0) {
       try {
         const mesh = JSON.parse(carveRun.stdout);
@@ -387,6 +395,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
           viewAxes: mesh.viewAxes,
           unconstrainedAxes: mesh.unconstrainedAxes,
           limitations: mesh.limitations,
+          diagonalAmbiguitiesResolved: mesh.diagonalAmbiguitiesResolved,
           meshPath: path.relative(GENERATED_ROOT, meshPath),
           fusion,
         };
@@ -394,7 +403,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
         hullError = "hull mesh record could not be parsed";
       }
     } else {
-      hullError = `visual_hull.py failed: ${carveRun.stderr || carveRun.stdout || "no output"}`;
+      hullError = `carve_hull.py failed: ${carveRun.stderr || carveRun.stdout || "no output"}`;
     }
   }
 
@@ -425,12 +434,49 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
 
   const totalComponents = Object.values(views).reduce((sum, v) => sum + (v?.componentCandidates?.length ?? 0), 0);
 
-  // Phase 6a: validate the carved mesh's topology and self-intersection.
+  // Phase 6, part 0: ordinary mesh hygiene (weld, drop degenerate/
+  // duplicate faces, fix winding) ahead of validation. Does not repair
+  // non-manifold edges -- carve_hull.py already prevents those from
+  // existing in the raw mesh; see repair_mesh.py's docstring for why a
+  // post-mesh repair can't fix them for this pipeline's validator anyway.
+  const repairedMeshPath = path.join(hullDir, "mesh.repaired.json");
+  const repairRun = runPython(RECON_ROOT, "repair_mesh.py", [meshPath, "--out", repairedMeshPath, "--json"]);
+  let meshRepair: MeshRepairSummary | undefined;
+  if (repairRun.status === 0) {
+    try {
+      const parsed = JSON.parse(repairRun.stdout);
+      meshRepair = { ...parsed, repairedMeshPath: path.relative(GENERATED_ROOT, repairedMeshPath) };
+    } catch {
+      // meshRepair stays undefined -> handled as a failure below
+    }
+  }
+
+  if (!meshRepair) {
+    return NextResponse.json({
+      generationId,
+      stage: "mesh-repair-failed",
+      message: `Mesh repair failed: ${repairRun.stderr || repairRun.stdout || "repair_mesh.py produced no output"}`,
+      viewsProvided,
+      viewsRequired: REQUIRED_VIEW_SLOTS,
+      views,
+      alignment,
+      hull,
+    });
+  }
+
+  // Phase 6a: validate the repaired mesh's topology and self-intersection.
   // visual_hull.py's own docstring claims its output is a closed
   // 2-manifold by construction -- this checks that claim against the
   // actual mesh rather than trusting the comment.
   const validationPath = path.join(hullDir, "validation.json");
-  const validateRun = runPython(RECON_ROOT, "validate_mesh.py", [meshPath, "--out", validationPath, "--json"]);
+  const validateRun = runPython(RECON_ROOT, "validate_mesh.py", [
+    repairedMeshPath,
+    "--resolution",
+    String(hull.resolution),
+    "--out",
+    validationPath,
+    "--json",
+  ]);
   let meshValidation: MeshValidation | undefined;
   if (validateRun.status === 0) {
     try {
@@ -450,6 +496,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       views,
       alignment,
       hull,
+      meshRepair,
     });
   }
 
@@ -466,6 +513,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       views,
       alignment,
       hull,
+      meshRepair,
       meshValidation,
     });
   }
@@ -475,7 +523,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
   // with topology defects could hide or worsen them in ways this script
   // has no way to detect.
   const smoothedMeshPath = path.join(hullDir, "mesh.smoothed.json");
-  const smoothRun = runPython(RECON_ROOT, "smooth_mesh.py", [meshPath, "--out", smoothedMeshPath, "--json"]);
+  const smoothRun = runPython(RECON_ROOT, "smooth_mesh.py", [repairedMeshPath, "--out", smoothedMeshPath, "--json"]);
   let smoothing: MeshSmoothingSummary | undefined;
   if (smoothRun.status === 0) {
     try {
@@ -501,6 +549,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       views,
       alignment,
       hull,
+      meshRepair,
       meshValidation,
     });
   }
@@ -521,6 +570,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
     views,
     alignment,
     hull,
+    meshRepair,
     meshValidation,
     smoothing,
   });

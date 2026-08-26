@@ -132,15 +132,24 @@ export default function GeneratePage() {
       hullCarvedDetail = result.message;
     } else if (status === "working") hullCarved = "active";
 
+    const reachedMeshRepair = !!result?.meshRepair;
     const reachedMeshValidation = !!result?.meshValidation;
 
     let componentsDetected: StageState = "pending";
     let componentsDetectedDetail: string | undefined;
-    if (reachedMeshValidation || result?.stage === "mesh-validation-failed") componentsDetected = "done";
+    if (reachedMeshRepair || result?.stage === "mesh-repair-failed") componentsDetected = "done";
     else if (result?.stage === "component-detection-failed") {
       componentsDetected = "failed";
       componentsDetectedDetail = result.message;
     } else if (status === "working") componentsDetected = "active";
+
+    let meshRepaired: StageState = "pending";
+    let meshRepairedDetail: string | undefined;
+    if (reachedMeshValidation || result?.stage === "mesh-validation-failed") meshRepaired = "done";
+    else if (result?.stage === "mesh-repair-failed") {
+      meshRepaired = "failed";
+      meshRepairedDetail = result.message;
+    } else if (status === "working") meshRepaired = "active";
 
     let meshValidated: StageState = "pending";
     let meshValidatedDetail: string | undefined;
@@ -176,6 +185,7 @@ export default function GeneratePage() {
       { id: "aligned", label: "Multi-view geometry calculated", state: aligned, detail: alignedDetail },
       { id: "hull", label: "3D structure carved", state: hullCarved, detail: hullCarvedDetail },
       { id: "components", label: "Structural components detected", state: componentsDetected, detail: componentsDetectedDetail },
+      { id: "mesh-repaired", label: "Mesh repaired", state: meshRepaired, detail: meshRepairedDetail },
       { id: "mesh-valid", label: "Mesh validated", state: meshValidated, detail: meshValidatedDetail },
       { id: "smoothed", label: "Mesh smoothed", state: smoothed, detail: smoothedDetail },
       { id: "viewer", label: "Loading 3D viewer", state: viewer, detail: viewerDetail },
@@ -376,6 +386,24 @@ export default function GeneratePage() {
                 <div className="mt-4 border border-red-200 bg-red-50 px-4 py-3.5">
                   <p className="text-[12.5px] font-medium text-red-700">Structural component detection failed</p>
                   <p className="mt-1 text-[12px] leading-relaxed text-red-600">{result.message}</p>
+                </div>
+              )}
+
+              {result?.stage === "mesh-repair-failed" && (
+                <div className="mt-4 border border-red-200 bg-red-50 px-4 py-3.5">
+                  <p className="text-[12.5px] font-medium text-red-700">Mesh repair failed</p>
+                  <p className="mt-1 text-[12px] leading-relaxed text-red-600">{result.message}</p>
+                </div>
+              )}
+
+              {result?.meshRepair && (
+                <div className="mt-4 border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
+                  <p className="text-[12.5px] leading-relaxed text-[var(--foreground)]">
+                    Mesh hygiene: {result.meshRepair.degenerateTrianglesRemoved} degenerate,{" "}
+                    {result.meshRepair.duplicateFacesRemoved} duplicate face(s) removed;{" "}
+                    {result.meshRepair.windingFlips} winding flip(s); {result.meshRepair.triangleCountBefore} →{" "}
+                    {result.meshRepair.triangleCountAfter} triangles.
+                  </p>
                 </div>
               )}
 

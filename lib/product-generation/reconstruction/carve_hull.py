@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Phase 4: carve a visual hull, fixing a real topology defect in the raw
+voxel grid before meshing it.
+
+Not vendored -- new code, but it deliberately reuses the vendored,
+unmodified forge/stage3_build/visual_hull.py for everything except the one
+step that needed a fix: descriptor validation (`validate_visual_hull_descriptor`),
+per-view axis/sampling logic (`_VIEW_AXES`, `_sample_mask`), and the actual
+boundary-surface mesher (`_boundary_surface`) are all imported and used
+as-is. This script only computes the raw voxel occupancy (replicating
+`carve_visual_hull`'s own sampling loop, since that function doesn't expose
+its `occupied` set to callers) and inserts one new step between "compute
+occupancy" and "mesh it": resolving diagonal-only voxel adjacencies.
+
+ROOT CAUSE THIS FIXES: a voxel grid built by intersecting 2-3 photographed
+silhouettes is not guaranteed to be a "nice" convex/axis-aligned shape --
+a real product's irregular outline can carve to an occupancy set where two
+occupied voxels touch only DIAGONALLY (sharing an edge or corner of the
+grid) while the voxels between them, in the straight (face-adjacent)
+directions, are empty. `_boundary_surface` (vendored, correct for
+face-adjacent occupancy) emits a face from EACH of the two voxels toward
+that shared grid edge, so the edge ends up used by four triangles instead
+of two -- a genuine non-manifold edge. Reproduced with a synthetic
+"bowtie" silhouette (two squares touching at one corner): the resulting
+mesh's non-manifold edges sit at the exact (x, y) of the pinch, running
+the full depth the carve extrudes it through -- confirming this mechanism
+exactly, not a guess.
+
+IMPORTANT, AND WHY THE FIX HAS TO LIVE HERE (not as a post-mesh repair):
+this pipeline's own validator (validate_mesh.py, wrapping vendored
+geometry_integrity.mesh_edge_counts) counts edges by VERTEX POSITION, not
+vertex index. A post-mesh repair that duplicates indices at a pinch point
+(the textbook "split a non-manifold vertex/edge" mesh-repair technique)
+does not change what mesh_edge_counts measures, because the duplicated
+vertices still sit at the same position -- confirmed empirically: doing
+exactly that repair left `nonManifoldEdges` unchanged. The two occupied
+voxels are genuinely, spatially touching; the only real fix is to decide,
+before meshing, whether that touch should be a connection or not. This
+resolves it as a connection (fills one of the two empty bridge cells,
+making the touch a proper shared face) rather than a disconnection
+(eroding one of the voxels away), because a visual hull is already
+documented (visual_hull.py's own docstring) as a conservative UPPER BOUND
+on the true shape -- filling a thin, ambiguous bridge is consistent with
+that same conservative bias, whereas eroding could sever two parts of a
+real object (e.g. a bag body and a flap) that are genuinely connected but
+only carve to a diagonal touch at this voxel resolution.
+
+This generalizes to any silhouette shape, not just the reproduction case:
+every 2x2 window in each of the 3 axis-aligned planes, at every depth
+along the third axis, is checked for the diagonal-occupied /
+diagonal-empty pattern, independent of what object produced the
+occupancy.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+_VENDOR_STAGE3 = Path(__file__).resolve().parent.parent / "img2threejs-vendor" / "forge" / "stage3_build"
+sys.path.insert(0, str(_VENDOR_STAGE3))
+from visual_hull import (  # noqa: E402
+    _AXIS_NAMES,
+    _VIEW_AXES,
+    _VIEW_FREE_AXIS,
+    _boundary_surface,
+    _sample_mask,
+    validate_visual_hull_descriptor,
+)
+
+Voxel = tuple[int, int, int]
+
+# (varying axis A, varying axis B, fixed axis) for each of the 3 axis-aligned plane families.
+_PLANE_AXES: tuple[tuple[int, int, int], ...] = ((0, 1, 2), (1, 2, 0), (2, 0, 1))
+MAX_RESOLUTION_PASSES = 8
+
+
+def compute_occupancy(descriptor: dict[str, Any]) -> tuple[set[Voxel], list[float], list[float], int]:
+    """Replicates carve_visual_hull's own occupancy loop exactly (same
+    bounds/step/centre math, same per-view sampling) since that function
+    doesn't return `occupied` to its caller."""
+    bounds = descriptor["bounds"]
+    low = [float(v) for v in bounds["min"]]
+    high = [float(v) for v in bounds["max"]]
+    resolution = int(descriptor["resolution"])
+    views = descriptor["views"]
+    step = [(high[axis] - low[axis]) / resolution for axis in range(3)]
+
+    def centre(index: int, axis: int) -> float:
+        return low[axis] + (index + 0.5) * step[axis]
+
+    occupied: set[Voxel] = set()
+    for ix in range(resolution):
+        cx = centre(ix, 0)
+        for iy in range(resolution):
+            cy = centre(iy, 1)
+            for iz in range(resolution):
+                cz = centre(iz, 2)
+                point = (cx, cy, cz)
+                inside = True
+                for view in views:
+                    column_axis, column_flip, row_axis, row_flip = _VIEW_AXES[view["axis"]]
+                    span_c = high[column_axis] - low[column_axis]
+                    span_r = high[row_axis] - low[row_axis]
+                    u = (point[column_axis] - low[column_axis]) / span_c
+                    v = (point[row_axis] - low[row_axis]) / span_r
+                    if column_flip:
+                        u = 1.0 - u
+                    if row_flip:
+                        v = 1.0 - v
+                    if not _sample_mask(view["mask"], u, v):
+                        inside = False
+                        break
+                if inside:
+                    occupied.add((ix, iy, iz))
+    return occupied, low, step, resolution
+
+
+def _cell(axis_a: int, axis_b: int, axis_fixed: int, a: int, b: int, fixed: int) -> Voxel:
+    coords = [0, 0, 0]
+    coords[axis_a] = a
+    coords[axis_b] = b
+    coords[axis_fixed] = fixed
+    return (coords[0], coords[1], coords[2])
+
+
+def _resolve_pass(occupied: set[Voxel], resolution: int) -> int:
+    """One scan over every 2x2 window in all 3 axis-aligned plane families.
+    Returns how many cells were filled in this pass."""
+    added = 0
+    for axis_a, axis_b, axis_fixed in _PLANE_AXES:
+        for fixed in range(resolution):
+            for a in range(resolution - 1):
+                for b in range(resolution - 1):
+                    c00 = _cell(axis_a, axis_b, axis_fixed, a, b, fixed)
+                    c10 = _cell(axis_a, axis_b, axis_fixed, a + 1, b, fixed)
+                    c01 = _cell(axis_a, axis_b, axis_fixed, a, b + 1, fixed)
+                    c11 = _cell(axis_a, axis_b, axis_fixed, a + 1, b + 1, fixed)
+                    o00, o10, o01, o11 = c00 in occupied, c10 in occupied, c01 in occupied, c11 in occupied
+                    if o00 and o11 and not o10 and not o01:
+                        occupied.add(c10)
+                        added += 1
+                    elif o10 and o01 and not o00 and not o11:
+                        occupied.add(c00)
+                        added += 1
+    return added
+
+
+def resolve_diagonal_ambiguities(occupied: set[Voxel], resolution: int) -> tuple[set[Voxel], int]:
+    """Fixed-point iteration: filling one ambiguity can occasionally create
+    or reveal another nearby, so this repeats until a pass finds nothing
+    left to fix (guaranteed to terminate -- occupancy only grows, and the
+    grid is finite) or a small safety cap is hit."""
+    occupied = set(occupied)
+    total_added = 0
+    for _ in range(MAX_RESOLUTION_PASSES):
+        added = _resolve_pass(occupied, resolution)
+        total_added += added
+        if added == 0:
+            break
+    return occupied, total_added
+
+
+def carve(descriptor: dict[str, Any]) -> dict[str, Any]:
+    errors: list[str] = []
+    validate_visual_hull_descriptor("carve", descriptor, errors)
+    if errors:
+        raise ValueError("; ".join(errors))
+
+    occupied, low, step, resolution = compute_occupancy(descriptor)
+    occupied, diagonal_ambiguities_resolved = resolve_diagonal_ambiguities(occupied, resolution)
+
+    vertices, indices = _boundary_surface(occupied, low, step, resolution)
+
+    views = descriptor["views"]
+    covered_axes = {_VIEW_FREE_AXIS[view["axis"]] for view in views}
+    unconstrained = [_AXIS_NAMES[axis] for axis in range(3) if axis not in covered_axes]
+    triangle_count = len(indices) // 3
+
+    limitations = [
+        "a visual hull is the intersection of silhouette cones: it is an upper bound on the true "
+        "shape and can never contain a concavity that no supplied view sees as background",
+    ]
+    if len(views) < 3:
+        limitations.append(
+            f"only {len(views)} views supplied, so the hull extrudes along "
+            f"{', '.join(unconstrained) or 'no'} and is loose in that direction"
+        )
+    if diagonal_ambiguities_resolved > 0:
+        limitations.append(
+            f"{diagonal_ambiguities_resolved} diagonally-touching voxel pair(s) were bridged to avoid "
+            "a non-manifold mesh -- this fills in a thin, ambiguous connection rather than arbitrarily "
+            "severing it, consistent with the hull's own upper-bound bias"
+        )
+
+    return {
+        "vertices": vertices,
+        "indices": indices,
+        "triangleCount": triangle_count,
+        "triangleBudget": int(descriptor["triangleBudget"]),
+        "resolution": resolution,
+        "occupiedVoxelCount": len(occupied),
+        "totalVoxelCount": resolution**3,
+        "occupiedFraction": round(len(occupied) / max(1, resolution**3), 6),
+        "viewAxes": [view["axis"] for view in views],
+        "unconstrainedAxes": unconstrained,
+        "limitations": limitations,
+        "diagonalAmbiguitiesResolved": diagonal_ambiguities_resolved,
+    }
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Carve a visual hull from a descriptor JSON, with diagonal-adjacency repair.")
+    parser.add_argument("descriptor", type=Path, help="JSON file holding the visualHull descriptor")
+    parser.add_argument("--out", type=Path, help="write the carved mesh JSON here")
+    parser.add_argument("--json", action="store_true", help="print the full result as JSON")
+    args = parser.parse_args(argv)
+    try:
+        descriptor = json.loads(args.descriptor.read_text())
+        result = carve(descriptor)
+    except Exception as exc:  # noqa: BLE001
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.out:
+        args.out.write_text(json.dumps(result))
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"carved {result['occupiedVoxelCount']}/{result['totalVoxelCount']} voxels "
+            f"({result['occupiedFraction']:.4f}) into {result['triangleCount']} triangles "
+            f"from views {result['viewAxes']}"
+        )
+        for line in result["limitations"]:
+            print(f"  note: {line}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
