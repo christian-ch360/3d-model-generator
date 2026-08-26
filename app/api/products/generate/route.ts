@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
-import type { AlignmentResult, MultiViewGenerationResult, ViewSilhouette, ViewSlot, ViewValidation } from "@/types/generation";
+import type { AlignmentResult, HullMeshSummary, MultiViewGenerationResult, ViewSilhouette, ViewSlot, ViewValidation } from "@/types/generation";
 import { ALL_VIEW_SLOTS, REQUIRED_VIEW_SLOTS } from "@/types/generation";
 
 // Dev-only proof-of-concept route. No database, no auth, no queue: a "job"
@@ -15,18 +15,21 @@ import { ALL_VIEW_SLOTS, REQUIRED_VIEW_SLOTS } from "@/types/generation";
 // image and hand it to an LLM (lib/product-generation/specAuthoring.ts,
 // now legacy) to author an ObjectSculptSpec. Production reconstruction no
 // longer calls an LLM at all. This is Phase 1 (multi-view ingestion +
-// validation), Phase 2 (per-view silhouette extraction), and Phase 3 (view
-// alignment + dimension estimation) of its deterministic replacement: it
-// accepts 4-6 named-view images (front/back/left/right required, top/bottom
-// optional), runs each through the same vendored deterministic probe/
-// admission scripts as before (per-view, not once), extracts a real
-// foreground-mask silhouette for every admitted view
-// (lib/product-generation/reconstruction/extract_silhouette.py), then
-// combines those silhouettes into estimated relative object dimensions
-// (lib/product-generation/reconstruction/align_views.py). It does not yet
-// reconstruct actual geometry -- visual-hull carving and mesh generation
-// haven't been built, so a fully processed view set still ends in an
-// honest "views-aligned" result rather than a faked model.
+// validation), Phase 2 (per-view silhouette extraction), Phase 3 (view
+// alignment + dimension estimation), and Phase 4 (visual-hull geometry
+// reconstruction) of its deterministic replacement: it accepts 4-6 named-
+// view images (front/back/left/right required, top/bottom optional), runs
+// each through the same vendored deterministic probe/admission scripts as
+// before (per-view, not once), extracts a real foreground-mask silhouette
+// for every admitted view (lib/product-generation/reconstruction/
+// extract_silhouette.py), combines those into estimated relative object
+// dimensions (lib/product-generation/reconstruction/align_views.py), then
+// carves a real visual-hull mesh from front/left/top
+// (lib/product-generation/reconstruction/build_hull_descriptor.py feeding
+// the vendored, unmodified forge/stage3_build/visual_hull.py). Mesh
+// validation/smoothing and Three.js viewer integration haven't been built
+// yet, so a fully processed view set ends in an honest "hull-carved"
+// result (with a real mesh on disk) rather than a wired-up model.
 
 export const runtime = "nodejs";
 
@@ -35,9 +38,19 @@ const VENDOR_ROOT = path.join(PROJECT_ROOT, "lib/product-generation/img2threejs-
 const RECON_ROOT = path.join(PROJECT_ROOT, "lib/product-generation/reconstruction");
 const GENERATED_ROOT = path.join(PROJECT_ROOT, "generated-products");
 
+// Node's spawnSync default maxBuffer is 1MB -- fine for the small JSON
+// probe/admission/silhouette records, but a carved mesh's vertex/index
+// arrays (printed to stdout via --json, not just written to --out) can
+// exceed that easily, and spawnSync's response to an overflowing buffer is
+// to kill the child and return a non-zero status with no explanation --
+// not a Python-side failure at all. 64MB is comfortably above anything
+// this pipeline's resolution/triangle caps can produce.
+const MAX_PYTHON_BUFFER_BYTES = 64 * 1024 * 1024;
+
 function runPython(baseDir: string, scriptRelPath: string, args: string[]) {
   const result = spawnSync("python3", [path.join(baseDir, scriptRelPath), ...args], {
     encoding: "utf-8",
+    maxBuffer: MAX_PYTHON_BUFFER_BYTES,
   });
   return { stdout: result.stdout, stderr: result.stderr, status: result.status };
 }
@@ -267,17 +280,81 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
     });
   }
 
+  // Phase 4: carve a real visual-hull mesh. Only front/left/top feed the
+  // carve itself (see build_hull_descriptor.py's docstring for why); those
+  // three are guaranteed to have silhouette records whenever front/left do
+  // (required) and top does when the caller provided it.
+  const hullDir = path.join(jobDir, "hull");
+  const descriptorPath = path.join(hullDir, "descriptor.json");
+  const meshPath = path.join(hullDir, "mesh.json");
+
+  const descriptorArgs = [
+    "--front",
+    silhouetteRecordAbsPaths.front!,
+    "--left",
+    silhouetteRecordAbsPaths.left!,
+    "--alignment",
+    alignmentPath,
+    "--out",
+    descriptorPath,
+  ];
+  if (silhouetteRecordAbsPaths.top) descriptorArgs.push("--top", silhouetteRecordAbsPaths.top);
+
+  const descriptorRun = runPython(RECON_ROOT, "build_hull_descriptor.py", descriptorArgs);
+
+  let hull: HullMeshSummary | undefined;
+  let hullError: string | undefined;
+  if (descriptorRun.status !== 0) {
+    hullError = `descriptor build failed: ${descriptorRun.stderr || descriptorRun.stdout || "build_hull_descriptor.py failed"}`;
+  } else {
+    const carveRun = runPython(VENDOR_ROOT, "forge/stage3_build/visual_hull.py", [descriptorPath, "--out", meshPath, "--json"]);
+    if (carveRun.status === 0) {
+      try {
+        const mesh = JSON.parse(carveRun.stdout);
+        hull = {
+          triangleCount: mesh.triangleCount,
+          resolution: mesh.resolution,
+          occupiedVoxelCount: mesh.occupiedVoxelCount,
+          totalVoxelCount: mesh.totalVoxelCount,
+          occupiedFraction: mesh.occupiedFraction,
+          viewAxes: mesh.viewAxes,
+          unconstrainedAxes: mesh.unconstrainedAxes,
+          limitations: mesh.limitations,
+          meshPath: path.relative(GENERATED_ROOT, meshPath),
+        };
+      } catch {
+        hullError = "hull mesh record could not be parsed";
+      }
+    } else {
+      hullError = `visual_hull.py failed: ${carveRun.stderr || carveRun.stdout || "no output"}`;
+    }
+  }
+
+  if (!hull) {
+    return NextResponse.json({
+      generationId,
+      stage: "hull-carve-failed",
+      message: `Visual-hull carving failed: ${hullError}`,
+      viewsProvided,
+      viewsRequired: REQUIRED_VIEW_SLOTS,
+      views,
+      alignment,
+    });
+  }
+
   return NextResponse.json({
     generationId,
-    stage: "views-aligned",
+    stage: "hull-carved",
     message:
-      "All required views were probed, admitted, had their silhouettes extracted, and were aligned into " +
-      "estimated relative dimensions. Geometry reconstruction (visual-hull carving, mesh generation) has not " +
-      "been built yet, so no 3D model can be produced from these views yet." +
-      (alignment.warnings.length > 0 ? ` Warnings: ${alignment.warnings.join(" ")}` : ""),
+      `A visual-hull mesh was carved from ${hull.viewAxes.join("+")} views: ${hull.triangleCount} triangles, ` +
+      `${(hull.occupiedFraction * 100).toFixed(1)}% of the ${hull.resolution}³ voxel grid occupied. ` +
+      "Mesh validation/smoothing and Three.js viewer integration have not been built yet, so this mesh isn't " +
+      "loadable in the customizer's viewer yet." +
+      (alignment.warnings.length > 0 ? ` Alignment warnings: ${alignment.warnings.join(" ")}` : ""),
     viewsProvided,
     viewsRequired: REQUIRED_VIEW_SLOTS,
     views,
     alignment,
+    hull,
   });
 }

@@ -77,13 +77,14 @@ export default function GeneratePage() {
     if (canBuild) selected = "done";
     else if (providedRequiredCount > 0) selected = "active";
 
-    const reachedValidation =
-      result?.stage === "silhouette-extraction-failed" || result?.stage === "alignment-failed" || result?.stage === "views-aligned";
+    const pastValidationStages = new Set(["silhouette-extraction-failed", "alignment-failed", "hull-carve-failed", "hull-carved"]);
+    const pastSilhouettesStages = new Set(["alignment-failed", "hull-carve-failed", "hull-carved"]);
+    const pastAlignmentStages = new Set(["hull-carve-failed", "hull-carved"]);
 
     let validated: StageState = "pending";
     let validatedDetail: string | undefined;
     if (status === "working") validated = "active";
-    else if (reachedValidation) validated = "done";
+    else if (result && pastValidationStages.has(result.stage)) validated = "done";
     else if (result?.stage === "views-rejected") {
       validated = "failed";
       const rejected = REQUIRED_VIEW_SLOTS.filter((slot) => result.views[slot] && !result.views[slot]!.admitted);
@@ -92,7 +93,7 @@ export default function GeneratePage() {
 
     let silhouettes: StageState = "pending";
     let silhouettesDetail: string | undefined;
-    if (result?.stage === "views-aligned" || result?.stage === "alignment-failed") silhouettes = "done";
+    if (result && pastSilhouettesStages.has(result.stage)) silhouettes = "done";
     else if (result?.stage === "silhouette-extraction-failed") {
       silhouettes = "failed";
       silhouettesDetail = result.message;
@@ -100,17 +101,26 @@ export default function GeneratePage() {
 
     let aligned: StageState = "pending";
     let alignedDetail: string | undefined;
-    if (result?.stage === "views-aligned") aligned = "done";
+    if (result && pastAlignmentStages.has(result.stage)) aligned = "done";
     else if (result?.stage === "alignment-failed") {
       aligned = "failed";
       alignedDetail = result.message;
     } else if (status === "working") aligned = "active";
+
+    let hullCarved: StageState = "pending";
+    let hullCarvedDetail: string | undefined;
+    if (result?.stage === "hull-carved") hullCarved = "done";
+    else if (result?.stage === "hull-carve-failed") {
+      hullCarved = "failed";
+      hullCarvedDetail = result.message;
+    } else if (status === "working") hullCarved = "active";
 
     return [
       { id: "selected", label: "Required views selected", state: selected },
       { id: "validated", label: "Required views validated", state: validated, detail: validatedDetail },
       { id: "silhouettes", label: "Image silhouettes extracted", state: silhouettes, detail: silhouettesDetail },
       { id: "aligned", label: "Multi-view geometry calculated", state: aligned, detail: alignedDetail },
+      { id: "hull", label: "3D structure carved", state: hullCarved, detail: hullCarvedDetail },
     ];
   }, [canBuild, providedRequiredCount, status, result]);
 
@@ -206,7 +216,10 @@ export default function GeneratePage() {
                 </div>
               )}
 
-              {(result?.stage === "views-aligned" || result?.stage === "alignment-failed") && (
+              {result &&
+                (result.stage === "alignment-failed" ||
+                  result.stage === "hull-carve-failed" ||
+                  result.stage === "hull-carved") && (
                 <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3">
                   {result.viewsProvided.map((slot) => {
                     const silhouette = result.views[slot]?.silhouette;
@@ -239,7 +252,7 @@ export default function GeneratePage() {
                 </div>
               )}
 
-              {result?.stage === "views-aligned" && result.alignment && (
+              {(result?.stage === "hull-carve-failed" || result?.stage === "hull-carved") && result.alignment && (
                 <div className="mt-4">
                   <div className="border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
                     <p className="text-[12.5px] leading-relaxed text-[var(--foreground)]">
@@ -247,18 +260,42 @@ export default function GeneratePage() {
                       {result.alignment.dimensions.height.toFixed(2)}, depth {result.alignment.dimensions.depth.toFixed(2)}{" "}
                       (largest axis normalized to 1.0).
                     </p>
-                    <p className="mt-2 text-[11.5px] leading-relaxed text-[var(--secondary)]">{result.message}</p>
                   </div>
 
                   {result.alignment.warnings.length > 0 && (
                     <div className="mt-3 border border-amber-200 bg-amber-50 px-4 py-3">
-                      <p className="text-[12px] font-medium text-amber-800">Consistency warnings</p>
+                      <p className="text-[12px] font-medium text-amber-800">Alignment consistency warnings</p>
                       <ul className="mt-1 list-disc pl-4 text-[11.5px] leading-relaxed text-amber-700">
                         {result.alignment.warnings.map((warning, i) => (
                           <li key={i}>{warning}</li>
                         ))}
                       </ul>
                     </div>
+                  )}
+                </div>
+              )}
+
+              {result?.stage === "hull-carve-failed" && (
+                <div className="mt-4 border border-red-200 bg-red-50 px-4 py-3.5">
+                  <p className="text-[12.5px] font-medium text-red-700">Visual-hull carving failed</p>
+                  <p className="mt-1 text-[12px] leading-relaxed text-red-600">{result.message}</p>
+                </div>
+              )}
+
+              {result?.stage === "hull-carved" && result.hull && (
+                <div className="mt-4 border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
+                  <p className="text-[12.5px] leading-relaxed text-[var(--foreground)]">
+                    Visual hull carved from {result.hull.viewAxes.join(" + ")} views: {result.hull.triangleCount}{" "}
+                    triangles, {(result.hull.occupiedFraction * 100).toFixed(1)}% of the {result.hull.resolution}³
+                    voxel grid occupied.
+                  </p>
+                  <p className="mt-2 text-[11.5px] leading-relaxed text-[var(--secondary)]">{result.message}</p>
+                  {result.hull.limitations.length > 0 && (
+                    <ul className="mt-2 list-disc pl-4 text-[11px] leading-relaxed text-[var(--secondary)]">
+                      {result.hull.limitations.map((note, i) => (
+                        <li key={i}>{note}</li>
+                      ))}
+                    </ul>
                   )}
                 </div>
               )}

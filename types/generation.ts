@@ -80,12 +80,33 @@ export interface AlignmentResult {
   warnings: string[];
 }
 
+/** Phase 4 output: a real visual-hull mesh, carved by the vendored,
+ * unmodified forge/stage3_build/visual_hull.py from a descriptor this
+ * pipeline's own build_hull_descriptor.py assembles out of the Phase 2/3
+ * results. Only front/left/top (when provided) are fed into the carve
+ * itself -- see build_hull_descriptor.py's docstring for why back/right/
+ * bottom stay consistency-only rather than being merged in. The vertices/
+ * indices are large and live only in the on-disk `meshPath` record. */
+export interface HullMeshSummary {
+  triangleCount: number;
+  resolution: number;
+  occupiedVoxelCount: number;
+  totalVoxelCount: number;
+  occupiedFraction: number;
+  viewAxes: string[];
+  unconstrainedAxes: string[];
+  limitations: string[];
+  /** Path relative to generated-products/ for the full mesh JSON (vertices + indices). */
+  meshPath: string;
+}
+
 export type MultiViewGenerationStage =
   | "awaiting-views" // fewer than the required views have been provided
   | "views-rejected" // all required views provided, but one or more failed the admission gate
   | "silhouette-extraction-failed" // an admitted view's silhouette extraction crashed unexpectedly
   | "alignment-failed" // view alignment / dimension estimation crashed unexpectedly
-  | "views-aligned"; // every required (and any provided optional) view passed admission, had its silhouette extracted, AND was aligned into estimated relative dimensions -- geometry reconstruction (visual-hull carving, mesh generation) isn't built yet
+  | "hull-carve-failed" // descriptor building or visual-hull carving crashed unexpectedly
+  | "hull-carved"; // every required (and any provided optional) view was processed through silhouette extraction, alignment, AND a real visual-hull mesh was carved -- mesh validation/smoothing and Three.js viewer integration aren't built yet
 
 export interface MultiViewGenerationResult {
   /** Stable id derived from the content of every provided view, in a fixed
@@ -99,4 +120,6 @@ export interface MultiViewGenerationResult {
   views: Partial<Record<ViewSlot, ViewValidation>>;
   /** Present once Phase 3 has run successfully. */
   alignment?: AlignmentResult;
+  /** Present once Phase 4 has run successfully. */
+  hull?: HullMeshSummary;
 }
