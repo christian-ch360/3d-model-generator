@@ -10,17 +10,15 @@ export type GenerationStage =
   | "admitted"
   | "rejected"
   | "matched-existing-artifact"
-  | "awaiting-agent-authoring" // fallback when no LLM key is configured
-  | "authoring-failed"
+  // LEGACY AI PIPELINE — DISABLED: "awaiting-agent-authoring" and
+  // "authoring-failed" used to describe the old LLM-based spec-authoring
+  // step and are gone now that step is gone. An admitted image with no
+  // existing artifact currently reports "deterministic-pipeline-pending"
+  // until the new multi-view reconstruction pipeline replaces it.
+  | "deterministic-pipeline-pending"
   | "generation-failed"
   | "validation-failed"
-  | "generated"; // a brand-new spec + model were authored for this upload
-
-export interface AuthoringAttemptLog {
-  attempt: number;
-  outcome: "validated" | "invalid";
-  validatorOutput: string;
-}
+  | "generated"; // a brand-new model was produced for this upload
 
 export interface GenerationResult {
   slug: string;
@@ -28,10 +26,6 @@ export interface GenerationResult {
   message: string;
   probe?: unknown;
   admission?: unknown;
-  /** Present once a spec was authored, whether or not it went on to
-   * validate/generate successfully -- lets the UI show real diagnostic
-   * detail rather than a bare pass/fail. */
-  authoringLog?: AuthoringAttemptLog[];
   /** Present only when a spec+model already existed for this exact image
    * (matched by content hash) -- see generated-products/<slug>/. */
   artifact?: {

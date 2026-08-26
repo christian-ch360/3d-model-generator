@@ -1,3 +1,13 @@
+// LEGACY AI PIPELINE — DISABLED
+//
+// This module expands an LLM-authored fragment (see specAuthoring.ts, also
+// legacy) into a full ObjectSculptSpec. It is NOT imported by
+// app/api/products/generate/route.ts or any other live code path. Kept as
+// legacy reference -- the boilerplate-expansion PATTERN here may still be
+// useful for the new deterministic multi-view component-assembly step, but
+// its input type (AuthoredFragment) is inherently LLM-shaped and must not be
+// wired back into production as-is.
+
 import type { AuthoredFragment, LeanComponent, LeanMaterial } from "./specAuthoring";
 
 /** Expands one LLM-authored component into the full ObjectSculptSpec

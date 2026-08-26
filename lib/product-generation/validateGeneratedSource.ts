@@ -11,15 +11,15 @@ const DISALLOWED_TOKENS = [
 const IMPORT_RE = /^import\s.*?\sfrom\s+["']([^"']+)["'];?\s*$/gm;
 
 /**
- * The only guard between LLM-influenced spec content and code that runs in
- * a browser: generated TypeScript is treated as untrusted, full stop, and
+ * The only guard between untrusted spec-derived content and code that runs
+ * in a browser: generated TypeScript is treated as untrusted, full stop, and
  * is never eval'd/required server-side. This is a lightweight, string-level
  * check (not a full AST sandbox) appropriate to what's actually at risk
  * here -- generate_threejs_factory.py (deterministic, vendored, unmodified)
  * only ever embeds spec VALUES as JSON literals into a fixed code template;
- * the LLM never supplies executable code, only data. This check exists to
- * catch the code template itself drifting outside its expected shape, not
- * to sandbox arbitrary attacker-authored programs.
+ * whatever produced the spec never supplies executable code, only data.
+ * This check exists to catch the code template itself drifting outside its
+ * expected shape, not to sandbox arbitrary attacker-authored programs.
  */
 export function checkGeneratedSourceIsSafe(source: string): { ok: true } | { ok: false; reason: string } {
   for (const token of DISALLOWED_TOKENS) {

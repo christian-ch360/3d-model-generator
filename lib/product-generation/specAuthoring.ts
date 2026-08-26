@@ -1,3 +1,12 @@
+// LEGACY AI PIPELINE — DISABLED
+//
+// Production reconstruction no longer uses an LLM: this file is kept only
+// as historical/legacy reference (and in case any of its patterns are worth
+// reusing) and is NOT imported by app/api/products/generate/route.ts or any
+// other live code path. Do not re-wire this back in without an explicit
+// decision to reverse that -- see the architecture-pivot discussion for why
+// AI/LLM involvement was removed from the production spec-authoring step.
+//
 // The one place an LLM is called in this pipeline. It is responsible ONLY
 // for the judgment-heavy reconstruction step -- analyzing the reference
 // image and authoring the ObjectSculptSpec's judgment-dependent fields

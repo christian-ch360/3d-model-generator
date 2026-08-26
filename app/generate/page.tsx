@@ -18,12 +18,6 @@ const HOW_IT_WORKS = [
   { n: "04", title: "Customize", body: "The resulting model can be customized inside TOTE&CARRY." },
 ] as const;
 
-const AUTHORING_SUCCESSOR_STAGES = new Set([
-  "generated",
-  "generation-failed",
-  "validation-failed",
-  "matched-existing-artifact",
-]);
 const CODEGEN_SUCCESSOR_STAGES = new Set(["generated", "validation-failed", "matched-existing-artifact"]);
 const VALIDATED_STAGES = new Set(["generated", "matched-existing-artifact"]);
 
@@ -31,12 +25,6 @@ function admissionRejectionReason(admission: unknown): string {
   const reasons = (admission as { reasons?: unknown[] } | null)?.reasons;
   if (Array.isArray(reasons) && reasons.length > 0) return reasons.map(String).join("; ");
   return "The reference-admission gate rejected this image.";
-}
-
-function lastAuthoringDetail(result: GenerationResult | null): string | undefined {
-  const log = result?.authoringLog;
-  if (!log || log.length === 0) return result?.message;
-  return `${log.length} attempt(s). Last validator output: ${log[log.length - 1].validatorOutput.slice(0, 300)}`;
 }
 
 export default function GeneratePage() {
@@ -93,17 +81,6 @@ export default function GeneratePage() {
       admission = "done";
     }
 
-    let authoring: StageState = "pending";
-    let authoringDetail: string | undefined;
-    if (result?.stage === "authoring-failed") {
-      authoring = "failed";
-      authoringDetail = lastAuthoringDetail(result);
-    } else if (result && AUTHORING_SUCCESSOR_STAGES.has(result.stage)) {
-      authoring = "done";
-    }
-
-    const specValidated: StageState = authoring === "done" ? "done" : authoring === "failed" ? "failed" : "pending";
-
     let tsGenerated: StageState = "pending";
     if (result?.stage === "generation-failed") tsGenerated = "failed";
     else if (result && CODEGEN_SUCCESSOR_STAGES.has(result.stage)) tsGenerated = "done";
@@ -131,8 +108,6 @@ export default function GeneratePage() {
     return [
       { id: "analyzed", label: "Image analyzed", state: analyzed },
       { id: "admission", label: "Reference admission checked", state: admission, detail: admissionDetail },
-      { id: "authoring", label: "Authoring 3D structure", state: authoring, detail: authoringDetail },
-      { id: "spec-validated", label: "ObjectSculptSpec validated", state: specValidated },
       { id: "typescript", label: "TypeScript model generated", state: tsGenerated },
       { id: "model-validated", label: "Model validated", state: modelValidated, detail: modelValidatedDetail },
       { id: "viewer", label: "Loading 3D viewer", state: viewer, detail: viewerDetail },
@@ -141,8 +116,7 @@ export default function GeneratePage() {
 
   const showStages = status === "working" || result != null;
   const isFailure =
-    result &&
-    (result.stage === "authoring-failed" || result.stage === "generation-failed" || result.stage === "validation-failed");
+    result && (result.stage === "generation-failed" || result.stage === "validation-failed");
   const canCustomize = result?.stage === "matched-existing-artifact" && viewerStatus === "loaded";
 
   return (
@@ -183,7 +157,7 @@ export default function GeneratePage() {
             </button>
             {status === "working" && (
               <p className="text-[11px] text-[var(--secondary)]">
-                This can take up to a minute — a vision model is analyzing the reference and authoring the 3D structure.
+                Checking the reference image against the reconstruction pipeline.
               </p>
             )}
           </div>
@@ -204,26 +178,10 @@ export default function GeneratePage() {
                 <GenerationStages stages={stages} />
               </div>
 
-              {result?.authoringLog && result.authoringLog.length > 0 && (
-                <details className="mt-4 text-[11px]">
-                  <summary className="cursor-pointer font-medium text-[var(--secondary)]">
-                    Authoring attempt log ({result.authoringLog.length})
-                  </summary>
-                  <div className="mt-2 space-y-2">
-                    {result.authoringLog.map((entry) => (
-                      <pre key={entry.attempt} className="overflow-x-auto rounded bg-black/5 p-2">
-                        {`attempt ${entry.attempt} — ${entry.outcome}\n${entry.validatorOutput}`}
-                      </pre>
-                    ))}
-                  </div>
-                </details>
-              )}
-
-              {result?.stage === "awaiting-agent-authoring" && (
+              {result?.stage === "deterministic-pipeline-pending" && (
                 <div className="mt-6 border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
                   <p className="text-[12.5px] leading-relaxed text-[var(--foreground)]">
-                    Reference analysis complete. This image requires agent authoring before a final
-                    ObjectSculptSpec can be generated.
+                    Reference image probed and admitted. The deterministic reconstruction pipeline is not yet built.
                   </p>
                   <p className="mt-2 text-[11.5px] leading-relaxed text-[var(--secondary)]">{result.message}</p>
                 </div>
