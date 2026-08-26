@@ -128,6 +128,12 @@ def build_descriptor(tmp: Path, silhouettes: dict[str, Path], alignment_path: Pa
             "--right", str(silhouettes["right"]),
             "--alignment", str(alignment_path),
             "--out", str(descriptor_path),
+            # Pinned explicitly: this test also feeds the descriptor straight
+            # to the vendored carve_visual_hull for the "unfixed" comparison,
+            # which enforces its own resolution<=32 cap unconditionally (only
+            # carve_hull.py's wrapper raises that cap) -- pinning keeps this
+            # topology test independent of Phase 9's pipeline-default change.
+            "--resolution", "24",
         ]
     )
     assert result.returncode == 0, f"build_hull_descriptor.py failed: {result.stderr}"

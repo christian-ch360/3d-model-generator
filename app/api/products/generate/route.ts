@@ -12,6 +12,7 @@ import type {
   MeshSmoothingSummary,
   MeshValidation,
   MultiViewGenerationResult,
+  ReconstructionFidelity,
   ViewSilhouette,
   ViewSlot,
   ViewValidation,
@@ -343,6 +344,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
   const hullDir = path.join(jobDir, "hull");
   const descriptorPath = path.join(hullDir, "descriptor.json");
   const meshPath = path.join(hullDir, "mesh.json");
+  const carveSummaryPath = path.join(hullDir, "carve-summary.json");
 
   const descriptorArgs = [
     "--front",
@@ -397,8 +399,14 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
           limitations: mesh.limitations,
           diagonalAmbiguitiesResolved: mesh.diagonalAmbiguitiesResolved,
           meshPath: path.relative(GENERATED_ROOT, meshPath),
+          components: mesh.components ?? [],
           fusion,
         };
+        // Phase 9: carve_hull.py's full summary (including the per-component
+        // bridging report) is only in stdout above -- persisted here so
+        // reconstruction_fidelity.py can read it back after smoothing, same
+        // pattern as every other stage's own JSON artifact on disk.
+        await writeFile(carveSummaryPath, carveRun.stdout);
       } catch {
         hullError = "hull mesh record could not be parsed";
       }
@@ -554,6 +562,34 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
     });
   }
 
+  // Phase 9: reconstruction fidelity is a SEPARATE measurement from mesh
+  // validity above -- it asks whether the (already-valid) mesh actually
+  // looks like the photographed product, by projecting it back into every
+  // supplied view and comparing against that view's own real silhouette,
+  // plus proportion/consistency/structural-component checks. A low score
+  // here does not mean the mesh is invalid; a high score here never
+  // substitutes for the validity gate already passed above.
+  let reconstructionFidelity: ReconstructionFidelity | undefined;
+  const fidelityRun = runPython(RECON_ROOT, "reconstruction_fidelity.py", [
+    smoothedMeshPath,
+    "--descriptor",
+    descriptorPath,
+    "--carve-summary",
+    carveSummaryPath,
+    "--alignment",
+    alignmentPath,
+    "--silhouettes-dir",
+    silhouetteDir,
+    "--json",
+  ]);
+  if (fidelityRun.status === 0) {
+    try {
+      reconstructionFidelity = JSON.parse(fidelityRun.stdout);
+    } catch {
+      // reconstructionFidelity stays undefined -- reported as unavailable, not faked
+    }
+  }
+
   return NextResponse.json({
     generationId,
     stage: "mesh-smoothed",
@@ -564,7 +600,10 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       `bounding-diagonal shrink from ${smoothing.iterations} Laplacian iteration(s)). ` +
       `${totalComponents} unlabeled structural component candidate(s) detected across all views. ` +
       "This mesh is not yet wired into the real product configurator -- it's shown in a standalone viewer here." +
-      (alignment.warnings.length > 0 ? ` Alignment warnings: ${alignment.warnings.join(" ")}` : ""),
+      (alignment.warnings.length > 0 ? ` Alignment warnings: ${alignment.warnings.join(" ")}` : "") +
+      (reconstructionFidelity
+        ? ` Reconstruction fidelity: ${reconstructionFidelity.compositeScore}/100 (mesh validity is a separate, already-passed check).`
+        : ""),
     viewsProvided,
     viewsRequired: REQUIRED_VIEW_SLOTS,
     views,
@@ -573,5 +612,6 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
     meshRepair,
     meshValidation,
     smoothing,
+    reconstructionFidelity,
   });
 }

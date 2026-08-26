@@ -182,6 +182,12 @@ def build_mesh(tmp: Path) -> tuple[dict, int]:
             *view_args,
             "--alignment", str(alignment_path),
             "--out", str(descriptor_path),
+            # Pinned explicitly: this test reproduces a SPECIFIC, exact
+            # false-positive fingerprint (insideVertexCount=39, edgeCount=8352,
+            # etc.) captured at resolution 24 during the original fuzz --
+            # pinning keeps it reproducing that exact case independent of
+            # Phase 9's pipeline-default resolution change.
+            "--resolution", "24",
         ]
     )
     assert result.returncode == 0, f"build_hull_descriptor.py failed: {result.stderr}"

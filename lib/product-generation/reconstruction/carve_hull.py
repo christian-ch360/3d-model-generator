@@ -50,6 +50,34 @@ every 2x2 window in each of the 3 axis-aligned planes, at every depth
 along the third axis, is checked for the diagonal-occupied /
 diagonal-empty pattern, independent of what object produced the
 occupancy.
+
+PHASE 9 ADDITION -- STRUCTURAL COMPONENT BRIDGING: after the diagonal-
+ambiguity repair, `reconstruct_components.bridge_islands` looks for
+face-disconnected voxel islands (typically a thin protrusion like a
+shoulder strap or handle, which barely changes most views' silhouettes and
+so survives the AND-across-axes carve as a real but disconnected blob) and
+fills a short voxel corridor to the main body when the gap is small enough
+to clearly be the same photographed feature. See that module's own
+docstring for why this is a natural extension of the diagonal-ambiguity
+repair above, not a new mesh-generation technique. Bridged occupancy is
+re-run through `resolve_diagonal_ambiguities` once more, since a fresh
+straight-line corridor can itself create a new diagonal-only touch.
+
+PHASE 9 ADDITION -- RESOLUTION CAP: the vendored `validate_visual_hull_descriptor`
+caps resolution at `MAX_VISUAL_HULL_RESOLUTION = 32` (and, jointly,
+`triangleBudget` at `MAX_VISUAL_HULL_TRIANGLES = 400_000`, which is what
+actually forces resolution <= 32 in practice: `32**3*12 = 393,216` clears
+that budget cap but `33**3*12` does not). Both were conservative defaults,
+not a real performance limit -- benchmarked directly against a real six-
+view descriptor, occupancy + repair + meshing at resolution 64 completes in
+~1.4s in pure Python, producing ~49k triangles (nowhere near the worst-case
+3.1M the budget formula assumes). Per this project's existing convention of
+wrapping rather than editing vendored modules (e.g. validate_mesh.py never
+edits self_intersection.py), `carve()` below calls the vendored validator
+as-is, then discards ONLY the two error strings that exist solely because
+of those two constants, and ONLY when the descriptor's actual resolution
+is within `EXTENDED_MAX_RESOLUTION` -- any other validation failure still
+aborts the carve exactly as before.
 """
 
 from __future__ import annotations
@@ -63,6 +91,8 @@ from typing import Any
 _VENDOR_STAGE3 = Path(__file__).resolve().parent.parent / "img2threejs-vendor" / "forge" / "stage3_build"
 sys.path.insert(0, str(_VENDOR_STAGE3))
 from visual_hull import (  # noqa: E402
+    MAX_VISUAL_HULL_RESOLUTION,
+    MAX_VISUAL_HULL_TRIANGLES,
     _AXIS_NAMES,
     _VIEW_AXES,
     _VIEW_FREE_AXIS,
@@ -70,12 +100,20 @@ from visual_hull import (  # noqa: E402
     _sample_mask,
     validate_visual_hull_descriptor,
 )
+from reconstruct_components import (  # noqa: E402
+    bridge_islands,
+    classify_components,
+)
 
 Voxel = tuple[int, int, int]
 
 # (varying axis A, varying axis B, fixed axis) for each of the 3 axis-aligned plane families.
 _PLANE_AXES: tuple[tuple[int, int, int], ...] = ((0, 1, 2), (1, 2, 0), (2, 0, 1))
 MAX_RESOLUTION_PASSES = 8
+
+# See the "RESOLUTION CAP" docstring note above -- raised from the vendored
+# 32 based on direct benchmarking, not a guess.
+EXTENDED_MAX_RESOLUTION = 64
 
 
 def compute_occupancy(descriptor: dict[str, Any]) -> tuple[set[Voxel], list[float], list[float], int]:
@@ -164,14 +202,36 @@ def resolve_diagonal_ambiguities(occupied: set[Voxel], resolution: int) -> tuple
     return occupied, total_added
 
 
-def carve(descriptor: dict[str, Any]) -> dict[str, Any]:
+def _validate_with_extended_resolution(descriptor: dict[str, Any]) -> None:
     errors: list[str] = []
     validate_visual_hull_descriptor("carve", descriptor, errors)
+    resolution = descriptor.get("resolution")
+    resolution_within_extended_cap = (
+        isinstance(resolution, int) and not isinstance(resolution, bool)
+        and MAX_VISUAL_HULL_RESOLUTION < resolution <= EXTENDED_MAX_RESOLUTION
+    )
+    if resolution_within_extended_cap:
+        resolution_cap_message = f"resolution must not exceed {MAX_VISUAL_HULL_RESOLUTION}"
+        triangle_cap_message = f"triangleBudget must not exceed {MAX_VISUAL_HULL_TRIANGLES}"
+        errors = [e for e in errors if resolution_cap_message not in e and triangle_cap_message not in e]
     if errors:
         raise ValueError("; ".join(errors))
 
+
+def carve(descriptor: dict[str, Any]) -> dict[str, Any]:
+    _validate_with_extended_resolution(descriptor)
+
     occupied, low, step, resolution = compute_occupancy(descriptor)
     occupied, diagonal_ambiguities_resolved = resolve_diagonal_ambiguities(occupied, resolution)
+
+    high = [low[axis] + step[axis] * resolution for axis in range(3)]
+    occupied, component_reports = bridge_islands(occupied, resolution)
+    if component_reports:
+        # a fresh straight-line bridge can itself create a new diagonal-only
+        # touch, so re-run the same repair once more before meshing.
+        occupied, extra_bridged = resolve_diagonal_ambiguities(occupied, resolution)
+        diagonal_ambiguities_resolved += extra_bridged
+    labeled_components = classify_components(component_reports, low, high, step)
 
     vertices, indices = _boundary_surface(occupied, low, step, resolution)
 
@@ -195,6 +255,17 @@ def carve(descriptor: dict[str, Any]) -> dict[str, Any]:
             "a non-manifold mesh -- this fills in a thin, ambiguous connection rather than arbitrarily "
             "severing it, consistent with the hull's own upper-bound bias"
         )
+    for component in labeled_components:
+        if component["bridged"]:
+            limitations.append(
+                f"structural component ({component['label']}, {component['voxelCount']} voxels) was carved as a "
+                f"disconnected fragment {component['gapVoxels']} voxels from the main body and bridged into it"
+            )
+        else:
+            limitations.append(
+                f"structural component ({component['label']}, {component['voxelCount']} voxels) could not be "
+                f"connected to the main body: {component['reason']}"
+            )
 
     return {
         "vertices": vertices,
@@ -209,6 +280,7 @@ def carve(descriptor: dict[str, Any]) -> dict[str, Any]:
         "unconstrainedAxes": unconstrained,
         "limitations": limitations,
         "diagonalAmbiguitiesResolved": diagonal_ambiguities_resolved,
+        "components": labeled_components,
     }
 
 

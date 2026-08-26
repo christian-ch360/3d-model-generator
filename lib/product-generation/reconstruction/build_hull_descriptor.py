@@ -55,7 +55,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _shared import unpack_bits  # noqa: E402
 
 MASK_SIZE = 48
-HULL_RESOLUTION = 24
+HULL_RESOLUTION = 48
+"""Phase 9: raised from 24. A controlled resolution sweep (24/48/64) against
+a real six-view backpack test showed occupied-voxel fraction and overall
+proportions essentially unchanged across all three (~52-54%, same w/h/d to
+within 2%) -- resolution alone does not recover missing silhouette-invisible
+features, confirming the root cause is informational, not a sampling-rate
+problem. What resolution DOES change: blocky axis-aligned steps become
+visibly smoother curves, and thin disconnected structural fragments (straps)
+are represented with more voxels (633/577 at res48 vs ~90 at res24), giving
+carve_hull.py's island-bridging more shape to work with. 48 was chosen over
+64 as the new default: carve+repair completes in ~0.6s (vs ~1.4s at 64) for
+a visibly smoother result, keeping triangle count (~27k) far more modest
+than 64's ~49k for a proportionally small further gain. See
+EXTENDED_MAX_RESOLUTION in carve_hull.py for why resolutions above the
+vendored 32-cap are accepted at all."""
 DEFAULT_CONFIDENCE = 0.7
 
 BoolGrid = list[list[bool]]

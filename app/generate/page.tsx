@@ -429,6 +429,33 @@ export default function GeneratePage() {
                 </div>
               )}
 
+              {/* Reconstruction fidelity is a SEPARATE measurement from mesh validity above --
+                  it can be low even though the mesh validated cleanly (validity says the geometry
+                  is well-formed; this says whether it looks like the photographed product). It
+                  must never be styled or worded as a pass/fail gate the way the validity panel is. */}
+              {result?.reconstructionFidelity && (
+                <div className="mt-4 border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
+                  <p className="text-[12.5px] font-medium text-[var(--foreground)]">
+                    Reconstruction fidelity: {result.reconstructionFidelity.compositeScore}/100
+                  </p>
+                  <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--secondary)]">
+                    Separate from mesh validity above -- measures how closely the model matches the
+                    supplied photographs, not whether the geometry is well-formed.
+                  </p>
+                  <ul className="mt-2 space-y-0.5 text-[11.5px] leading-relaxed text-[var(--secondary)]">
+                    <li>Silhouette match: {(result.reconstructionFidelity.silhouetteFidelity.meanIoU * 100).toFixed(1)}%</li>
+                    <li>Proportion match: {(result.reconstructionFidelity.proportionFidelity.score * 100).toFixed(1)}%</li>
+                    <li>Multi-view consistency: {(result.reconstructionFidelity.multiViewConsistency.score * 100).toFixed(1)}%</li>
+                    <li>
+                      Structural components found: {result.reconstructionFidelity.componentFidelity.bridged.length}/
+                      {result.reconstructionFidelity.componentFidelity.expected.length}
+                      {result.reconstructionFidelity.componentFidelity.missingEntirely.length > 0 &&
+                        ` (missing: ${result.reconstructionFidelity.componentFidelity.missingEntirely.join(", ")})`}
+                    </li>
+                  </ul>
+                </div>
+              )}
+
               {result?.stage === "smoothing-failed" && (
                 <div className="mt-4 border border-red-200 bg-red-50 px-4 py-3.5">
                   <p className="text-[12.5px] font-medium text-red-700">Mesh smoothing failed</p>

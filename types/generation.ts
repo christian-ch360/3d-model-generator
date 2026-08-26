@@ -119,6 +119,22 @@ export interface AxisFusionDiagnostic {
  * axis's mask fuses both opposing views when both are available (see
  * AxisFusionDiagnostic); the vertices/indices are large and live only in
  * the on-disk `meshPath` record. */
+/** Phase 9: a voxel island (typically a shoulder strap or top handle) that
+ * carve_hull.py's `reconstruct_components.bridge_islands` found disconnected
+ * from the main carved body and either bridged in (a short voxel corridor,
+ * the same repair family as diagonalAmbiguitiesResolved) or left
+ * disconnected because the gap was too large to attribute with confidence.
+ * `label` is inferred purely from 3D position/size/symmetry -- no image
+ * classification is involved in the label itself. */
+export interface StructuralComponent {
+  label: "leftStrap" | "rightStrap" | "handle" | "unclassified-protrusion";
+  voxelCount: number;
+  bridged: boolean;
+  gapVoxels: number | null;
+  bridgeVoxelsAdded?: number;
+  reason?: string;
+}
+
 export interface HullMeshSummary {
   triangleCount: number;
   resolution: number;
@@ -136,6 +152,56 @@ export interface HullMeshSummary {
   /** Path relative to generated-products/ for the full mesh JSON (vertices + indices). */
   meshPath: string;
   fusion?: Record<string, AxisFusionDiagnostic>;
+  /** Phase 9: structural components (straps/handle) found as disconnected
+   * voxel islands and bridged into the main body, or reported as an
+   * unresolved reconstruction uncertainty when the gap was too large. */
+  components: StructuralComponent[];
+}
+
+/** Phase 9 (lib/product-generation/reconstruction/reconstruction_fidelity.py):
+ * a SEPARATE score from mesh validity -- validity says the geometry is
+ * well-formed; this says whether it looks like the photographed product.
+ * Every sub-score is a real, measurable comparison this pipeline already
+ * has the data for (see that script's own docstring for the exact
+ * definitions); none of them is an assumed or invented number. A low
+ * compositeScore does NOT mean the mesh is invalid, and a high one never
+ * substitutes for the meshValidation gate. */
+export interface ReconstructionFidelity {
+  weights: { silhouette: number; proportion: number; consistency: number; components: number; depthShape: number };
+  silhouetteFidelity: {
+    perView: Record<string, { axis: string; iou: number; matchedTransform: string }>;
+    meanIoU: number;
+    viewsCompared: string[];
+  };
+  proportionFidelity: {
+    meshDimsNormalized: { width: number; height: number; depth: number };
+    expectedDimsNormalized: { width: number; height: number; depth: number };
+    globalScore: number;
+    heightBands: { band: [number, number]; widthDepthRatio: number }[];
+    taperVariation: number;
+    score: number;
+  };
+  multiViewConsistency: {
+    frontBackHeightDelta: number;
+    leftRightHeightDelta: number;
+    topRatioVsDerivedRatioDelta: number;
+    bottomRatioVsDerivedRatioDelta: number;
+    score: number;
+  };
+  componentFidelity: {
+    expected: string[];
+    bridged: string[];
+    unresolved: { label?: string; reason?: string }[];
+    missingEntirely: string[];
+    score: number;
+  };
+  depthShapeFidelity: {
+    bands?: { band: [number, number]; meshDepthFraction: number; photoDepthFraction: number }[];
+    score: number | null;
+    reason?: string;
+  };
+  /** 0-100. Composite of the five weighted sub-scores above. */
+  compositeScore: number;
 }
 
 /** Phase 6 (part 0) output (lib/product-generation/reconstruction/repair_mesh.py):
@@ -239,4 +305,6 @@ export interface MultiViewGenerationResult {
   meshValidation?: MeshValidation;
   /** Present once Phase 6 (part 2) has run successfully -- only reached when meshValidation.watertight && !selfIntersecting. */
   smoothing?: MeshSmoothingSummary;
+  /** Present once Phase 9's fidelity scoring has run successfully alongside smoothing. Never gates stage/success -- absence just means the score is unavailable, not that the mesh failed. */
+  reconstructionFidelity?: ReconstructionFidelity;
 }
