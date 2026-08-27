@@ -230,7 +230,14 @@ def carve(
     descriptor: dict[str, Any],
     surface_features_by_slot: dict[str, dict[str, Any]] | None = None,
     silhouette_records_by_slot: dict[str, dict[str, Any]] | None = None,
+    assembly_mode: str = "phase15_symmetric",
 ) -> dict[str, Any]:
+    """`assembly_mode`: "phase15_symmetric" (default, reproduces Phase 15's
+    exact behavior) or "phase16_confidence_gated" (Phase 16's A/B
+    experiment -- see correspond_features.py's own module docstring on
+    apply_confidence_gated_correction for what "asymmetric" can and cannot
+    mean here). Passed straight through to correspond_straps; nothing else
+    in this function branches on it."""
     _validate_with_extended_resolution(descriptor)
 
     occupied, low, step, resolution = compute_occupancy(descriptor)
@@ -275,13 +282,18 @@ def carve(
         # handle's own leg with the strap (see that function's docstring).
         handle_present_by_view = {slot: p["handle"] is not None for slot, p in protrusions_by_slot.items()}
         strap_estimate = correspond_straps(
-            {slot: p["straps"] for slot, p in protrusions_by_slot.items()}, handle_present_by_view
+            {slot: p["straps"] for slot, p in protrusions_by_slot.items()}, handle_present_by_view, assembly_mode
         )
         for side in strap_estimate["sides"]:
             component = left_strap if side["label"] == "leftStrap" else right_strap
             if component is not None:
                 component["confidence"] = max(component.get("confidence", 0.0), side["confidence"])
                 component["sourceViews"] = side["sourceViews"]
+                # Phase 16 (Task 7): surfaced on the component itself so it
+                # reaches the final carve summary/API response inspectable,
+                # not just internal to correspond_straps.
+                if "asymmetryDiagnostics" in side:
+                    component["asymmetryDiagnostics"] = side["asymmetryDiagnostics"]
         # Phase 15 (Task 1): a controlled resolution experiment (24/48/64,
         # real six-view test) found the available headroom above the
         # strap tops stays a near-constant ~4.2-4.7% of object height at
@@ -455,6 +467,11 @@ def main(argv: list[str]) -> int:
         "--silhouettes-dir", type=Path, default=None,
         help="directory of <slot>.json silhouette records, for surface-feature view-frame conversion",
     )
+    parser.add_argument(
+        "--assembly-mode", type=str, default="phase15_symmetric",
+        choices=["phase15_symmetric", "phase16_confidence_gated"],
+        help="Phase 16 A/B flag -- default reproduces Phase 15 exactly; phase16_confidence_gated activates the experimental confidence-gated asymmetric correction",
+    )
     args = parser.parse_args(argv)
     try:
         descriptor = json.loads(args.descriptor.read_text())
@@ -472,7 +489,7 @@ def main(argv: list[str]) -> int:
                 feat_path = args.surface_features_dir / f"{slot}.features.json"
                 if feat_path.exists() and slot in silhouette_records_by_slot:
                     surface_features_by_slot[slot] = json.loads(feat_path.read_text())
-        result = carve(descriptor, surface_features_by_slot, silhouette_records_by_slot)
+        result = carve(descriptor, surface_features_by_slot, silhouette_records_by_slot, args.assembly_mode)
     except Exception as exc:  # noqa: BLE001
         print(f"error: {exc}", file=sys.stderr)
         return 2

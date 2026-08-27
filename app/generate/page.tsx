@@ -36,6 +36,9 @@ export default function GeneratePage() {
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [viewerStatus, setViewerStatus] = useState<ViewerStatus>("idle");
   const [viewerError, setViewerError] = useState<string | null>(null);
+  // Phase 16: an isolated A/B experiment against the Phase 15 control --
+  // unchecked (the default) reproduces Phase 15 exactly.
+  const [phase16Enabled, setPhase16Enabled] = useState(false);
 
   const providedRequiredCount = REQUIRED_VIEW_SLOTS.filter((slot) => files[slot]).length;
   const canBuild = providedRequiredCount === REQUIRED_VIEW_SLOTS.length;
@@ -72,6 +75,7 @@ export default function GeneratePage() {
         const file = files[slot];
         if (file) formData.set(slot, file);
       }
+      if (phase16Enabled) formData.set("assemblyMode", "phase16_confidence_gated");
       const res = await fetch("/api/products/generate", { method: "POST", body: formData });
       if (!res.ok) {
         const body = await res.json().catch(() => null);
@@ -226,6 +230,14 @@ export default function GeneratePage() {
           </div>
 
           <div className="mt-6 flex flex-col items-center gap-2">
+            <label className="flex items-center gap-2 text-[11px] text-[var(--secondary)]">
+              <input
+                type="checkbox"
+                checked={phase16Enabled}
+                onChange={(e) => setPhase16Enabled(e.target.checked)}
+              />
+              Phase 16 experimental: confidence-gated asymmetric assembly (default is Phase 15)
+            </label>
             <button
               type="button"
               disabled={!canBuild || status === "working"}
@@ -359,7 +371,27 @@ export default function GeneratePage() {
                     Visual hull carved from {result.hull.viewAxes.join(" + ")} views: {result.hull.triangleCount}{" "}
                     triangles, {(result.hull.occupiedFraction * 100).toFixed(1)}% of the {result.hull.resolution}³
                     voxel grid occupied.
+                    {result.hull.assemblyMode === "phase16_confidence_gated" && (
+                      <> Assembly mode: Phase 16 (confidence-gated asymmetric).</>
+                    )}
                   </p>
+                  {result.hull.components?.some((c) => (c as { asymmetryDiagnostics?: unknown }).asymmetryDiagnostics) && (
+                    <ul className="mt-2 space-y-0.5 text-[11px] leading-relaxed text-[var(--secondary)]">
+                      {result.hull.components
+                        .filter((c) => (c as { asymmetryDiagnostics?: unknown }).asymmetryDiagnostics)
+                        .map((c, i) => {
+                          const diag = (c as unknown as { asymmetryDiagnostics: Record<string, unknown> }).asymmetryDiagnostics;
+                          return (
+                            <li key={i}>
+                              {String(diag.feature)}: gate={String(diag.asymmetryGate)}, front={String(diag.frontMeasurement)}
+                              (conf {String(diag.frontConfidence)}), back={String(diag.backMeasurement)} (conf{" "}
+                              {String(diag.backConfidence)}), disagreement={String(diag.normalizedDisagreement)}, final=
+                              {String(diag.finalValue)}
+                            </li>
+                          );
+                        })}
+                    </ul>
+                  )}
                   {result.hull.limitations.length > 0 && (
                     <ul className="mt-2 list-disc pl-4 text-[11px] leading-relaxed text-[var(--secondary)]">
                       {result.hull.limitations.map((note, i) => (

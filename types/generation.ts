@@ -161,6 +161,10 @@ export interface HullMeshSummary {
   diagonalAmbiguitiesResolved: number;
   /** Path relative to generated-products/ for the full mesh JSON (vertices + indices). */
   meshPath: string;
+  /** Phase 16 A/B flag actually used for this carve -- "phase15_symmetric"
+   * (the default, unchanged Phase 15 behavior) or "phase16_confidence_gated"
+   * (the experimental branch). */
+  assemblyMode?: string;
   fusion?: Record<string, AxisFusionDiagnostic>;
   /** Phase 9/10: structural components (straps/handle) and surface features
    * (zipper/seams), unified -- see StructuralComponent. */

@@ -103,6 +103,12 @@ function extractPHashDigits(rawStdout: string): string | null {
 export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGenerationResult>> {
   const formData = await req.formData();
 
+  // Phase 16 A/B flag: an isolated experiment against the Phase 15 control.
+  // Omitting this field (the normal request path) reproduces Phase 15
+  // exactly -- see carve_hull.py's own --assembly-mode default.
+  const assemblyModeField = formData.get("assemblyMode");
+  const assemblyMode = assemblyModeField === "phase16_confidence_gated" ? "phase16_confidence_gated" : "phase15_symmetric";
+
   const provided: Partial<Record<ViewSlot, { file: File; bytes: Buffer }>> = {};
   for (const slot of ALL_VIEW_SLOTS) {
     const entry = formData.get(slot);
@@ -421,6 +427,8 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       silhouetteDir,
       "--silhouettes-dir",
       silhouetteDir,
+      "--assembly-mode",
+      assemblyMode,
     ]);
     if (carveRun.status === 0) {
       try {
@@ -436,6 +444,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
           limitations: mesh.limitations,
           diagonalAmbiguitiesResolved: mesh.diagonalAmbiguitiesResolved,
           meshPath: path.relative(GENERATED_ROOT, meshPath),
+          assemblyMode,
           components: mesh.components ?? [],
           surfaceFeaturesApplied: mesh.surfaceFeaturesApplied ?? [],
           fusion,

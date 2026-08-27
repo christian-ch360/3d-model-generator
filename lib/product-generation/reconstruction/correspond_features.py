@@ -142,9 +142,158 @@ def correspond_handle(
     }
 
 
+# Task 5's four-tier classification, as score thresholds. Defined here
+# (ahead of score_measurement_confidence below and Phase 16's own gating
+# constants, which reuse CONFIDENCE_HIGH_MIN directly) so both can
+# reference it without a forward-reference.
+CONFIDENCE_HIGH_MIN = 0.75
+CONFIDENCE_MEDIUM_MIN = 0.45
+CONFIDENCE_LOW_MIN = 0.2
+
+
+def classify_confidence(score: float) -> str:
+    """Task 5: HIGH -> strong geometric constraint, MEDIUM -> soft
+    constraint, LOW -> supporting evidence only, VERY_LOW -> do not build
+    geometry from it. A label, not a gate -- callers decide what to do
+    with a LOW/VERY_LOW measurement; this never silently deletes data."""
+    if score >= CONFIDENCE_HIGH_MIN:
+        return "HIGH"
+    if score >= CONFIDENCE_MEDIUM_MIN:
+        return "MEDIUM"
+    if score >= CONFIDENCE_LOW_MIN:
+        return "LOW"
+    return "VERY_LOW"
+
+
+# ---------------------------------------------------------------------------
+# Phase 16 (Task 3): evidence-qualified asymmetric assembly.
+#
+# CRITICAL PREMISE CHECK, done before writing any of this: render_projection.py's
+# own _SLOT_AXIS maps front AND back to the SAME "front" axis -- i.e. both
+# collapse the identical Z (depth) range of the SAME 3D occupancy. That
+# means, for any mesh this pipeline can produce, front's projected mask and
+# back's are mathematically FIXED mirror images of each other (up to the
+# best-matching flip render_projection.py already searches for) -- no 3D
+# voxel arrangement can make them independently different beyond that
+# mirror relationship, because a full-range union-over-Z projection cannot
+# distinguish "material nearer the front" from "material nearer the back".
+# So "asymmetric assembly" cannot mean two independently-shaped silhouettes;
+# it can only mean CHOOSING, for the one shared blended value every lobe
+# still uses, a confidence-weighted point closer to whichever view's own
+# evidence is stronger, instead of a flat average -- and accepting that
+# moving closer to one view's target necessarily moves (not necessarily
+# worsens, but changes) the mirrored comparison against the other. That is
+# exactly what is implemented below; it is not a workaround for the
+# mirror constraint, it is the most that constraint allows.
+# ---------------------------------------------------------------------------
+
+# how confident the STRONGER of the two views must be before an asymmetric
+# (confidence-weighted, not 50/50) blend is even considered -- below this,
+# neither view's own measurement is trustworthy enough to justify favoring
+# it over a plain average. Set at the HIGH tier boundary already established
+# by classify_confidence(), so "asymmetry-worthy" means the same thing as
+# "this measurement alone would count as strong evidence".
+MIN_CONFIDENCE_FOR_ASYMMETRY = CONFIDENCE_HIGH_MIN
+
+# how much the two views' own (fraction-of-height) measurements must differ,
+# normalized by their own magnitude, before the difference is treated as a
+# genuine conflict rather than measurement noise -- reuses the same
+# AGREEMENT_TOLERANCE already used everywhere else in this module to decide
+# "do two views agree", so this isn't a new, unrelated scale.
+MIN_NORMALIZED_DISAGREEMENT_FOR_ASYMMETRY = AGREEMENT_TOLERANCE
+
+# how far the confidence-weighted blend may move away from the plain
+# (unweighted) average, as a fraction of the two measurements' own spread.
+# A pure confidence-weighted average is itself already bounded within
+# +/-0.5x the spread of the midpoint (it can only ever move as far as one
+# endpoint, in the limit of one confidence -> 0) -- setting this BELOW 0.5
+# is what makes it a real, independent safety bound rather than a redundant
+# restatement of that arithmetic fact: even an extreme confidence
+# imbalance can move the shared value at most 60% of the way to that
+# theoretical limit, so a single very-confident view can never drag the
+# result all the way to its own number, which would be indistinguishable
+# from discarding the other view's real evidence entirely.
+MAX_ASYMMETRIC_DISPLACEMENT_FRACTION = 0.3
+
+# how much of the FULL confidence-weighted correction to actually apply in
+# one step -- a smoothing factor so an asymmetric correction is a
+# deliberate, damped nudge toward the stronger evidence, not an abrupt jump
+# to the theoretical confidence-weighted optimum.
+ASYMMETRY_BLEND_FACTOR = 0.6
+
+
+def apply_confidence_gated_correction(
+    feature: str,
+    front_value: float | None,
+    front_confidence: float,
+    back_value: float | None,
+    back_confidence: float,
+) -> dict[str, Any]:
+    """Phase 16: given one feature's front and back measurement + confidence,
+    decides whether a confidence-weighted (asymmetric) blend is justified
+    over a plain average, and reports the full decision -- never fabricates
+    a correction, and never silently discards either view's evidence."""
+    plain_values = [v for v in (front_value, back_value) if v is not None]
+    plain_average = sum(plain_values) / len(plain_values) if plain_values else None
+
+    diagnostic: dict[str, Any] = {
+        "feature": feature,
+        "frontConfidence": round(front_confidence, 4),
+        "backConfidence": round(back_confidence, 4),
+        "frontMeasurement": front_value,
+        "backMeasurement": back_value,
+        "normalizedDisagreement": None,
+        "asymmetryGate": "VERY_LOW_EVIDENCE",
+        "correction": {"front": 0.0, "back": 0.0},
+        "direction": None,
+        "finalValue": plain_average,
+    }
+
+    if front_value is None or back_value is None:
+        # only one view has evidence at all -- nothing to reconcile, use
+        # whatever is available, gate is moot (no disagreement possible).
+        diagnostic["asymmetryGate"] = "NOT_APPLICABLE"
+        diagnostic["finalValue"] = plain_average
+        return diagnostic
+
+    magnitude = max(abs(front_value), abs(back_value), 1e-6)
+    disagreement = abs(front_value - back_value) / magnitude
+    diagnostic["normalizedDisagreement"] = round(disagreement, 4)
+
+    strongest_confidence = max(front_confidence, back_confidence)
+    if strongest_confidence < MIN_CONFIDENCE_FOR_ASYMMETRY:
+        diagnostic["asymmetryGate"] = "FAIL_LOW_CONFIDENCE"
+        return diagnostic
+    if disagreement < MIN_NORMALIZED_DISAGREEMENT_FOR_ASYMMETRY:
+        diagnostic["asymmetryGate"] = "FAIL_INSUFFICIENT_DISAGREEMENT"
+        return diagnostic
+
+    diagnostic["asymmetryGate"] = "PASS"
+    total_confidence = front_confidence + back_confidence
+    confidence_weighted = (
+        (front_value * front_confidence + back_value * back_confidence) / total_confidence
+        if total_confidence > 0
+        else plain_average
+    )
+    # cap the move away from the plain average, then damp by the blend factor
+    max_displacement = MAX_ASYMMETRIC_DISPLACEMENT_FRACTION * abs(front_value - back_value)
+    raw_displacement = confidence_weighted - plain_average
+    capped_displacement = max(-max_displacement, min(max_displacement, raw_displacement))
+    final_value = plain_average + ASYMMETRY_BLEND_FACTOR * capped_displacement
+
+    diagnostic["correction"] = {
+        "front": round(final_value - front_value, 4),
+        "back": round(final_value - back_value, 4),
+    }
+    diagnostic["direction"] = "toward_front" if front_confidence >= back_confidence else "toward_back"
+    diagnostic["finalValue"] = round(final_value, 4)
+    return diagnostic
+
+
 def correspond_straps(
     strap_by_view: dict[str, list[dict[str, float]]],
     handle_present_by_view: dict[str, bool] | None = None,
+    assembly_mode: str = "phase15_symmetric",
 ) -> dict[str, Any]:
     """Cross-checks front's two strap candidates against back's (and any
     other view's) own independent detections, by position (centre) and
@@ -162,7 +311,14 @@ def correspond_straps(
     discard low-confidence evidence outright -- but as a SOFT constraint
     (down-weighted), not equal to a view whose measurement is independently
     clean. Falls back to an unweighted average when not supplied, so
-    existing callers/tests keep their exact prior behavior."""
+    existing callers/tests keep their exact prior behavior.
+
+    Phase 16: `assembly_mode="phase16_confidence_gated"` additionally runs
+    apply_confidence_gated_correction() on the front/back tip heights and,
+    when its gate passes, uses that instead of the Phase 15 weighted
+    average -- reported per side under "asymmetryDiagnostics" either way,
+    so a caller can see exactly why asymmetry did or didn't activate.
+    Default mode reproduces Phase 15's output bit-for-bit."""
     front = strap_by_view.get("front") or []
     back = strap_by_view.get("back") or []
     handle_present_by_view = handle_present_by_view or {}
@@ -197,15 +353,44 @@ def correspond_straps(
             weighted_den += weight
         tip_height = round(weighted_num / weighted_den, 4) if weighted_den else None
 
-        sides.append(
-            {
-                "label": side_label,
-                "widthFraction": front_candidate["widthFraction"],
-                "tipHeightAboveBodyFraction": tip_height,
-                "confidence": round(confidence, 4),
-                "sourceViews": source_views,
-            }
-        )
+        asymmetry_diagnostic = None
+        if assembly_mode == "phase16_confidence_gated":
+            per_view_height = {slot: v.get("tipHeightAboveBodyFraction") for slot, v in tip_sources}
+            # same visibility(0.5)+isolation(+-0.3)+agreement(+-0.2) formula
+            # score_measurement_confidence() uses, computed inline here since
+            # this function only has the strap candidates, not the full
+            # per-slot protrusions dict that function needs.
+            def _view_confidence(slot: str) -> float:
+                if slot not in per_view_height or per_view_height[slot] is None:
+                    return 0.0
+                score = 0.5  # visible baseline
+                if handle_present_by_view.get(slot, True):
+                    score += 0.3  # isolation: this view's own handle detection resolved cleanly
+                if len(per_view_height) > 1:
+                    score += 0.2 if confidence == MULTI_VIEW_CONFIDENCE_CAP else -0.2  # cross-view agreement
+                return max(0.0, min(1.0, score))
+
+            front_conf = _view_confidence("front")
+            back_conf = _view_confidence("back")
+            feature_name = "LEFT_STRAP_TIP" if side_label == "leftStrap" else "RIGHT_STRAP_TIP"
+            asymmetry_diagnostic = apply_confidence_gated_correction(
+                feature_name,
+                per_view_height.get("front"), front_conf,
+                per_view_height.get("back"), back_conf,
+            )
+            if asymmetry_diagnostic["asymmetryGate"] == "PASS":
+                tip_height = asymmetry_diagnostic["finalValue"]
+
+        entry = {
+            "label": side_label,
+            "widthFraction": front_candidate["widthFraction"],
+            "tipHeightAboveBodyFraction": tip_height,
+            "confidence": round(confidence, 4),
+            "sourceViews": source_views,
+        }
+        if asymmetry_diagnostic is not None:
+            entry["asymmetryDiagnostics"] = asymmetry_diagnostic
+        sides.append(entry)
     return {"sides": sides}
 
 
@@ -291,26 +476,6 @@ GAP_CENTRE_DRIFT_NOISE_FLOOR = 0.02
 # separated) -- a soft constraint, not a hard exclusion; MEDIUM confidence
 # per Task 5's classification, not VERY_LOW.
 ISOLATION_DOWNWEIGHT = 0.4
-
-# Task 5's four-tier classification, as score thresholds.
-CONFIDENCE_HIGH_MIN = 0.75
-CONFIDENCE_MEDIUM_MIN = 0.45
-CONFIDENCE_LOW_MIN = 0.2
-
-
-def classify_confidence(score: float) -> str:
-    """Task 5: HIGH -> strong geometric constraint, MEDIUM -> soft
-    constraint, LOW -> supporting evidence only, VERY_LOW -> do not build
-    geometry from it. A label, not a gate -- callers decide what to do
-    with a LOW/VERY_LOW measurement; this never silently deletes data."""
-    if score >= CONFIDENCE_HIGH_MIN:
-        return "HIGH"
-    if score >= CONFIDENCE_MEDIUM_MIN:
-        return "MEDIUM"
-    if score >= CONFIDENCE_LOW_MIN:
-        return "LOW"
-    return "VERY_LOW"
-
 
 def score_measurement_confidence(protrusions_by_slot: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     """Task 4: a deterministic confidence model per (feature, view) --
