@@ -59,6 +59,11 @@ export default function GeneratePage() {
   const [assemblyMode, setAssemblyMode] = useState<
     "phase15_symmetric" | "phase16_confidence_gated" | "phase17_handle_evidence"
   >("phase15_symmetric");
+  // Phase 19: depth calibration A/B. "auto" is the new production default
+  // (see depth_calibration.py) -- the other three values force one tier of
+  // the calibration hierarchy for comparison, matching the assemblyMode/
+  // attachmentTopology precedent above.
+  const [depthCalibrationMode, setDepthCalibrationMode] = useState<"auto" | "legacy" | "top" | "top_bottom">("auto");
 
   const providedRequiredCount = REQUIRED_VIEW_SLOTS.filter((slot) => files[slot]).length;
   const canBuild = providedRequiredCount === REQUIRED_VIEW_SLOTS.length;
@@ -96,6 +101,7 @@ export default function GeneratePage() {
         if (file) formData.set(slot, file);
       }
       if (assemblyMode !== "phase15_symmetric") formData.set("assemblyMode", assemblyMode);
+      if (depthCalibrationMode !== "auto") formData.set("depthCalibrationMode", depthCalibrationMode);
       const res = await fetch("/api/products/generate", { method: "POST", body: formData });
       if (!res.ok) {
         const body = await res.json().catch(() => null);
@@ -262,6 +268,19 @@ export default function GeneratePage() {
                 <option value="phase17_handle_evidence">Phase 17: handle material evidence recovery</option>
               </select>
             </label>
+            <label className="flex items-center gap-2 text-[11px] text-[var(--secondary)]">
+              Depth calibration (experimental):
+              <select
+                value={depthCalibrationMode}
+                onChange={(e) => setDepthCalibrationMode(e.target.value as typeof depthCalibrationMode)}
+                className="border border-[var(--border)] bg-[var(--background)] px-1 py-0.5 text-[11px]"
+              >
+                <option value="auto">Auto (default)</option>
+                <option value="legacy">Legacy (Phase 3, pre-Phase-19)</option>
+                <option value="top">Top-view only</option>
+                <option value="top_bottom">Top+bottom robust calibration</option>
+              </select>
+            </label>
             <button
               type="button"
               disabled={!canBuild || status === "working"}
@@ -368,6 +387,47 @@ export default function GeneratePage() {
                       (largest axis normalized to 1.0).
                     </p>
                   </div>
+
+                  {result.alignment.depthCalibration && (
+                    <div className="mt-3 border border-[var(--border)] bg-[var(--background)] px-4 py-3">
+                      <p className="text-[12px] font-medium text-[var(--foreground)]">Depth calibration (Phase 19)</p>
+                      <ul className="mt-1 space-y-0.5 text-[11.5px] leading-relaxed text-[var(--secondary)]">
+                        <li>
+                          Source:{" "}
+                          {
+                            {
+                              top: "Top view",
+                              bottom: "Bottom view",
+                              top_bottom: "Top + bottom (robust)",
+                              voxel: "Voxel occupancy",
+                              legacy: "Legacy (Phase 3)",
+                            }[result.alignment.depthCalibration.depthCalibrationSource] ?? "n/a"
+                          }
+                        </li>
+                        <li>
+                          Top ratio: {result.alignment.depthCalibration.topViewWidthDepthRatio?.toFixed(2) ?? "n/a"}
+                          {"  ·  "}
+                          Bottom ratio: {result.alignment.depthCalibration.bottomViewWidthDepthRatio?.toFixed(2) ?? "n/a"}
+                          {"  ·  "}
+                          Voxel ratio: {result.alignment.depthCalibration.voxelWidthDepthRatio?.toFixed(2) ?? "n/a"}
+                        </li>
+                        <li>
+                          Final physical ratio: {result.alignment.depthCalibration.physicalWidthDepthRatio?.toFixed(2) ?? "n/a"}
+                          {"  ·  "}
+                          Confidence:{" "}
+                          {typeof result.alignment.depthCalibration.depthCalibrationConfidence === "number"
+                            ? `${(result.alignment.depthCalibration.depthCalibrationConfidence * 100).toFixed(0)}%`
+                            : "n/a"}
+                        </li>
+                        <li>
+                          Fallback to legacy: {result.alignment.depthCalibration.fallback ? "Yes" : "No"}
+                          {result.alignment.depthCalibration.fallback && result.alignment.depthCalibration.fallbackReason
+                            ? ` -- ${result.alignment.depthCalibration.fallbackReason}`
+                            : ""}
+                        </li>
+                      </ul>
+                    </div>
+                  )}
 
                   {result.alignment.warnings.length > 0 && (
                     <div className="mt-3 border border-amber-200 bg-amber-50 px-4 py-3">

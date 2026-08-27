@@ -126,6 +126,23 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       ? attachmentTopologyField
       : "continuous";
 
+  // Phase 19: physical depth calibration. "auto" (default) is the new
+  // production behavior -- it only overrides the legacy front/back-vs-
+  // left/right depth derivation when top/bottom (or, absent both, voxel-
+  // occupancy) evidence supports a different value AND that value survives
+  // a sanity check against the voxel-occupancy footprint (see
+  // depth_calibration.py); a request with no top/bottom views still gets a
+  // real evidence-based estimate (the voxel tier), never a crash or an
+  // unvalidated guess. "legacy"/"top"/"top_bottom" force one tier of the
+  // hierarchy for the A/B experiment and comparison artifacts.
+  const depthCalibrationModeField = formData.get("depthCalibrationMode");
+  const depthCalibrationMode =
+    depthCalibrationModeField === "legacy" ||
+    depthCalibrationModeField === "top" ||
+    depthCalibrationModeField === "top_bottom"
+      ? depthCalibrationModeField
+      : "auto";
+
   const provided: Partial<Record<ViewSlot, { file: File; bytes: Buffer }>> = {};
   for (const slot of ALL_VIEW_SLOTS) {
     const entry = formData.get(slot);
@@ -362,7 +379,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
   if (silhouetteRecordAbsPaths.top) alignArgs.push("--top", silhouetteRecordAbsPaths.top);
   if (silhouetteRecordAbsPaths.bottom) alignArgs.push("--bottom", silhouetteRecordAbsPaths.bottom);
   const alignmentPath = path.join(jobDir, "alignment.json");
-  alignArgs.push("--out", alignmentPath, "--json");
+  alignArgs.push("--out", alignmentPath, "--depth-calibration-mode", depthCalibrationMode, "--json");
 
   const alignRun = runPython(RECON_ROOT, "align_views.py", alignArgs);
   let alignment: AlignmentResult | undefined;

@@ -76,6 +76,35 @@ export interface ViewAlignment {
   widthDepthRatio?: number; // present for top/bottom only
 }
 
+/** Phase 19: how align_views.py's depth (front-to-back thickness) was
+ * derived. The legacy method (mean front/back bbox width vs. mean left/
+ * right bbox width) was found, via the Phase 18 full-pipeline audit, to
+ * disagree in DIRECTION with both the top/bottom views' own direct
+ * footprint ratio and the voxel-occupancy footprint the fused masks
+ * actually produce -- a distortion invisible to per-axis silhouette IoU,
+ * since that metric normalizes each axis independently of physical bounds.
+ * This surfaces the calibration hierarchy's own diagnostics (never a
+ * hidden implementation detail) so a low-confidence or fallback result is
+ * visible, not silently trusted. See depth_calibration.py's own docstring
+ * for the full PRIMARY/SECONDARY/TERTIARY/FALLBACK ordering. */
+export interface DepthCalibration {
+  topViewWidthDepthRatio: number | null;
+  bottomViewWidthDepthRatio: number | null;
+  topBottomRatioDisagreement: number | null;
+  voxelWidthDepthRatio: number | null;
+  legacyWidthDepthRatio: number;
+  calibratedWidthDepthRatio: number | null;
+  /** The ratio actually used for this generation's physical depth (either
+   * the calibrated value or, on fallback, legacyWidthDepthRatio). */
+  physicalWidthDepthRatio: number;
+  depthCalibrationSource: "top" | "bottom" | "top_bottom" | "voxel" | "legacy";
+  depthCalibrationConfidence: number;
+  depthCalibrationMode: "auto" | "legacy" | "top" | "top_bottom";
+  fallback: boolean;
+  fallbackReason: string | null;
+  legacyDepthRaw: number;
+}
+
 export interface AlignmentResult {
   referenceHeightNormalized: number;
   perView: Partial<Record<ViewSlot, ViewAlignment>>;
@@ -92,6 +121,7 @@ export interface AlignmentResult {
    * front vs back height) -- large values mean the assumption in
    * align_views.py's docstring didn't hold for these particular photos. */
   consistency: Record<string, number>;
+  depthCalibration: DepthCalibration;
   warnings: string[];
 }
 

@@ -73,23 +73,31 @@ import sys
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _shared import relative_delta  # noqa: E402
+from depth_calibration import calibrate_depth  # noqa: E402
+
 HEIGHT_CONSISTENCY_WARNING_THRESHOLD = 0.15  # relative difference; front-vs-back, left-vs-right (see docstring)
 FOOTPRINT_RATIO_WARNING_THRESHOLD = 0.35  # relative difference; top/bottom ratio vs derived ratio (see docstring)
-
-
-def relative_delta(a: float, b: float) -> float:
-    denom = max(abs(a), abs(b), 1e-9)
-    return abs(a - b) / denom
 
 
 def load_silhouette(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text())
 
 
-def align(records: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def align(records: dict[str, dict[str, Any]], depth_calibration_mode: str = "auto") -> dict[str, Any]:
     """`records` maps slot -> parsed silhouette JSON (extract_silhouette.py
     output) for whichever of front/back/left/right/top/bottom were provided.
-    front, back, left, right are required keys; top/bottom are optional."""
+    front, back, left, right are required keys; top/bottom are optional.
+
+    `depth_calibration_mode` (Phase 19): "auto" (default), "legacy", "top",
+    or "top_bottom" -- see depth_calibration.calibrate_depth for the full
+    hierarchy. "auto" only overrides the legacy front/back-vs-left/right
+    depth derivation when top/bottom (or, absent both, voxel-occupancy)
+    evidence actually supports a different value AND that value survives a
+    sanity check against the voxel-occupancy footprint -- a generation with
+    no top/bottom views reproduces the pre-Phase-19 legacy result exactly,
+    unaffected by this parameter."""
     warnings: list[str] = []
 
     side_heights = {
@@ -131,7 +139,7 @@ def align(records: dict[str, dict[str, Any]]) -> dict[str, Any]:
         )
 
     width_raw = (per_view["front"]["correctedWidth"] + per_view["back"]["correctedWidth"]) / 2
-    depth_raw = (per_view["left"]["correctedWidth"] + per_view["right"]["correctedWidth"]) / 2
+    depth_raw_legacy = (per_view["left"]["correctedWidth"] + per_view["right"]["correctedWidth"]) / 2
     height_raw = reference_height
 
     consistency: dict[str, float] = {
@@ -144,11 +152,16 @@ def align(records: dict[str, dict[str, Any]]) -> dict[str, Any]:
             continue
         top_bbox = records[slot]["bboxNormalized"]
         # A top/bottom shot has no shared axis with the height reference, so
-        # it is never scale-corrected into width_raw/depth_raw -- only its
-        # own internal width:depth ratio is comparable to anything else.
+        # it is never scale-corrected into width_raw/depth_raw_legacy -- only
+        # its own internal width:depth ratio is comparable to anything else.
+        # This warning is deliberately computed against the LEGACY derived
+        # ratio, not the Phase 19-calibrated one below -- it exists
+        # specifically to diagnose the legacy method's own disagreement with
+        # top/bottom, which is exactly the disagreement Phase 18 found and
+        # Phase 19 now acts on (see depth_calibration.py).
         top_ratio = top_bbox["width"] / max(top_bbox["height"], 1e-9)
-        derived_ratio = width_raw / max(depth_raw, 1e-9)
-        ratio_delta = relative_delta(top_ratio, derived_ratio)
+        derived_ratio_legacy = width_raw / max(depth_raw_legacy, 1e-9)
+        ratio_delta = relative_delta(top_ratio, derived_ratio_legacy)
         per_view[slot] = {"widthDepthRatio": round(top_ratio, 4)}
         consistency[f"{slot}RatioVsDerivedRatioDelta"] = round(ratio_delta, 4)
         if ratio_delta > FOOTPRINT_RATIO_WARNING_THRESHOLD:
@@ -159,6 +172,13 @@ def align(records: dict[str, dict[str, Any]]) -> dict[str, Any]:
                 "naturally disagree with the main body's footprint) rather than inconsistent photography -- treat "
                 "the estimated footprint shape as an approximation, not a defect to fix."
             )
+
+    # Phase 19: calibrate depth from the strongest available evidence
+    # (top/bottom footprint > voxel occupancy > legacy), sanity-checked
+    # against voxel occupancy before being trusted -- see that module's
+    # docstring for the full hierarchy and why each tier is ordered as it is.
+    depth_raw, depth_calibration = calibrate_depth(records, width_raw, depth_raw_legacy, mode=depth_calibration_mode)
+    depth_calibration["legacyDepthRaw"] = round(depth_raw_legacy, 4)
 
     largest = max(width_raw, height_raw, depth_raw, 1e-9)
 
@@ -175,6 +195,7 @@ def align(records: dict[str, dict[str, Any]]) -> dict[str, Any]:
             "units": "relative",
         },
         "consistency": consistency,
+        "depthCalibration": depth_calibration,
         "warnings": warnings,
     }
 
@@ -189,6 +210,14 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--bottom", type=Path, default=None)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument(
+        "--depth-calibration-mode", type=str, default="auto",
+        choices=["auto", "legacy", "top", "top_bottom"],
+        help="Phase 19: 'auto' (default) calibrates depth from top/bottom footprint evidence when available and "
+             "sanity-checked against voxel occupancy, falling back to the legacy front/back-vs-left/right "
+             "derivation otherwise; 'legacy' always reproduces the pre-Phase-19 behavior exactly; 'top'/'top_bottom' "
+             "force a specific evidence tier (still voxel-sanity-checked) for the A/B experiment.",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -202,7 +231,7 @@ def main(argv: list[str]) -> int:
             records["top"] = load_silhouette(args.top)
         if args.bottom:
             records["bottom"] = load_silhouette(args.bottom)
-        result = align(records)
+        result = align(records, depth_calibration_mode=args.depth_calibration_mode)
     except Exception as exc:  # noqa: BLE001
         print(f"error: {exc}", file=sys.stderr)
         return 2

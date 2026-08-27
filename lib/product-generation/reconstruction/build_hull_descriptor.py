@@ -52,7 +52,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _shared import unpack_bits  # noqa: E402
+from _shared import unpack_bits, confidence_from_delta, DEFAULT_CONFIDENCE  # noqa: E402
 
 MASK_SIZE = 48
 HULL_RESOLUTION = 48
@@ -70,8 +70,6 @@ a visibly smoother result, keeping triangle count (~27k) far more modest
 than 64's ~49k for a proportionally small further gain. See
 EXTENDED_MAX_RESOLUTION in carve_hull.py for why resolutions above the
 vendored 32-cap are accepted at all."""
-DEFAULT_CONFIDENCE = 0.7
-
 BoolGrid = list[list[bool]]
 
 
@@ -144,12 +142,6 @@ def fuse_opposing(primary: BoolGrid, secondary: BoolGrid) -> tuple[BoolGrid, str
 
     fused = [[a and b for a, b in zip(row_a, row_b)] for row_a, row_b in zip(primary, best_grid)]
     return fused, best_name, round(best_iou, 4)
-
-
-def confidence_from_delta(delta: float | None) -> float:
-    if delta is None:
-        return DEFAULT_CONFIDENCE
-    return round(max(0.0, 1.0 - min(1.0, delta * 2)), 4)
 
 
 def axis_grid(
