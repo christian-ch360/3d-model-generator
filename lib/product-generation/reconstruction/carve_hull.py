@@ -265,7 +265,10 @@ def carve(
         protrusions_by_slot = {
             slot: detect_protrusions(record) for slot, record in silhouette_records_by_slot.items()
         }
-        handle_estimate = correspond_handle({slot: p["handle"] for slot, p in protrusions_by_slot.items()})
+        handle_estimate = correspond_handle(
+            {slot: p["handle"] for slot, p in protrusions_by_slot.items()},
+            use_recovered_material_evidence=(assembly_mode == "phase17_handle_evidence"),
+        )
         left_strap = next((c for c in labeled_components if c["label"] == "leftStrap"), None)
         right_strap = next((c for c in labeled_components if c["label"] == "rightStrap"), None)
 
@@ -469,7 +472,7 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument(
         "--assembly-mode", type=str, default="phase15_symmetric",
-        choices=["phase15_symmetric", "phase16_confidence_gated"],
+        choices=["phase15_symmetric", "phase16_confidence_gated", "phase17_handle_evidence"],
         help="Phase 16 A/B flag -- default reproduces Phase 15 exactly; phase16_confidence_gated activates the experimental confidence-gated asymmetric correction",
     )
     args = parser.parse_args(argv)

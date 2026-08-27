@@ -289,6 +289,78 @@ def score_handle_shape_fidelity(carve_summary: dict[str, Any]) -> dict[str, Any]
     }
 
 
+def score_handle_contour_breakdown(
+    carve_summary: dict[str, Any], negative_space_fidelity: dict[str, Any], assembly_fidelity: dict[str, Any]
+) -> dict[str, Any]:
+    """Phase 17 (Task 9/12): decomposes WHERE handleShapeFidelity's own low
+    score actually comes from -- outer contour (width), thickness/height,
+    negative-space boundary, or attachment geometry -- quantitatively,
+    reusing already-validated measurements rather than inventing new ones:
+
+    - widthError: built material width (2 * assembly's own centreHalfT *
+      the strap-to-strap span) vs measured (materialWidthFraction *
+      resolution) -- the handle's own material width, distinct from the
+      strap-to-strap span already reported as estimatedDimensions.width.
+    - heightError: identical to score_handle_shape_fidelity's own
+      relativeError (not recomputed independently -- restated here so all
+      of a single handle's error components sit in one place).
+    - negativeSpaceWidthError / negativeSpaceHeightError: 1 - each view's
+      own handleNegativeSpaceFidelity sub-score (front used for "width"
+      since front's own gap sits along the width axis; back used for
+      "height" only in the sense of being the second independent
+      measurement -- both are the SAME underlying wrongly-filled-pixel
+      fraction, just attributed to whichever view produced it).
+    - attachmentError: 1 - the average of the two strap tips' own
+      realization ratio from handleAssemblyFidelity's perLobe breakdown
+      (does the built attachment reach as high as the strap's own
+      measured tip, within real headroom).
+    """
+    handle = next((c for c in carve_summary.get("components", []) if c.get("label") == "handle"), None)
+    if handle is None or handle.get("geometricRepresentation") != "voxel-bridge":
+        return {"score": None, "reason": "no reconstructed handle geometry to decompose"}
+    assembly = handle.get("assembly")
+    measured = handle.get("measuredEstimate") or {}
+    resolution = handle.get("resolution")
+
+    width_error = None
+    if assembly and resolution and measured.get("materialWidthFraction") is not None:
+        p1, p2 = handle.get("attachmentPoints", [None, None])
+        if p1 is not None and p2 is not None:
+            span_voxels = ((p2[0] - p1[0]) ** 2 + (p2[2] - p1[2]) ** 2) ** 0.5
+            built_material_width = 2 * assembly.get("centreHalfT", 0.0) * span_voxels
+            measured_material_width = measured["materialWidthFraction"] * resolution
+            if measured_material_width > 0:
+                width_error = round(abs(built_material_width - measured_material_width) / measured_material_width, 4)
+
+    height_shape = score_handle_shape_fidelity(carve_summary)
+    height_error = height_shape.get("relativeError")
+
+    neg_space_by_view = (negative_space_fidelity or {}).get("perView") or {}
+    neg_space_width_error = round(1.0 - neg_space_by_view["front"]["score"], 4) if "front" in neg_space_by_view else None
+    neg_space_height_error = round(1.0 - neg_space_by_view["back"]["score"], 4) if "back" in neg_space_by_view else None
+
+    attachment_error = None
+    per_lobe = (assembly_fidelity or {}).get("perLobe") or {}
+    strap_ratios = [v["ratio"] for k, v in per_lobe.items() if k in ("leftStrap", "rightStrap")]
+    if strap_ratios:
+        attachment_error = round(1.0 - sum(strap_ratios) / len(strap_ratios), 4)
+
+    components = {
+        "outerContourWidth": width_error,
+        "thicknessHeight": height_error,
+        "negativeSpaceWidth": neg_space_width_error,
+        "negativeSpaceHeight": neg_space_height_error,
+        "attachmentGeometry": attachment_error,
+    }
+    available = {k: v for k, v in components.items() if v is not None}
+    dominant = max(available, key=available.get) if available else None
+    return {
+        "components": components,
+        "dominantErrorSource": dominant,
+        "reason": None if available else "insufficient data to decompose handleShapeFidelity's error",
+    }
+
+
 def score_handle_negative_space_fidelity(silhouette_comparison: dict[str, Any]) -> dict[str, Any]:
     """Phase 13 (Task 6): the negative space beside/under the handle loop
     -- background in the real photo -- as its own first-class measurement,
@@ -641,6 +713,7 @@ def compute_fidelity(
     handle_assembly_fidelity = score_handle_assembly_fidelity(carve_summary, handle_negative_space_fidelity)
     evidence_weighted_assembly_fidelity = score_evidence_weighted_assembly_fidelity(carve_summary)
     top_resolution_gain = score_top_resolution_gain(resolution_experiment)
+    handle_contour_breakdown = score_handle_contour_breakdown(carve_summary, handle_negative_space_fidelity, handle_assembly_fidelity)
 
     composite = (
         WEIGHTS["silhouette"] * silhouette["meanIoU"]
@@ -666,6 +739,7 @@ def compute_fidelity(
         "handleAssemblyFidelity": handle_assembly_fidelity,
         "evidenceWeightedAssemblyFidelity": evidence_weighted_assembly_fidelity,
         "topResolutionGain": top_resolution_gain,
+        "handleContourBreakdown": handle_contour_breakdown,
         "multiViewConsistency": consistency,
         "compositeScore": round(composite * 100, 1),
     }

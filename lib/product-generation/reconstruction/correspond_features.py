@@ -76,13 +76,39 @@ _HEIGHT_AXIS_CONSISTENT_SLOTS = {"front", "back"}
 
 def correspond_handle(
     handle_by_view: dict[str, dict[str, float] | None],
+    use_recovered_material_evidence: bool = False,
 ) -> dict[str, Any] | None:
     """Stages 2-5 for the handle specifically: combines whichever views'
     detect_structural_protrusions.py found a candidate into one estimate,
-    with confidence reflecting how many views actually corroborate it."""
-    supporting = {slot: h for slot, h in handle_by_view.items() if h is not None}
-    if not supporting:
+    with confidence reflecting how many views actually corroborate it.
+
+    Phase 17 (Task 1/2): detect_structural_protrusions.py can now recover a
+    handle-material measurement for a view whose ordinary gap-tracking
+    failed entirely (source="split_event_recovery" -- a single-row parent-
+    blob snapshot, likely to include some of the not-yet-separated straps'
+    own material, distinct from source="gap_tracking"'s multi-row-
+    persistence-confirmed measurement). Blending it in by default would
+    silently change Phase 15/16's own already-validated output the moment
+    detection recovers MORE evidence than before -- exactly what Task 1
+    forbids. `use_recovered_material_evidence=False` (the default) keeps
+    material_width/material_centre/material_height blending restricted to
+    "gap_tracking"-sourced views only, reproducing Phase 15/16 bit-for-bit;
+    Phase 17's own experimental mode passes True."""
+    all_raw = {slot: h for slot, h in handle_by_view.items() if h is not None}
+    if not all_raw:
         return None  # stage 1 found nothing anywhere -- no hallucination
+
+    # `widthFraction`/`heightAboveBodyFraction`/`centreFraction` measure the
+    # GAP between the straps -- a categorically different quantity from the
+    # handle's own MATERIAL width (materialWidthFraction etc. below). A
+    # source="split_event_recovery" view has no genuine gap measurement at
+    # all (its own gap-tracking found nothing); this ALWAYS excludes it
+    # from the gap-based blend below, regardless of the Phase 17 flag --
+    # blending a material-width number into a field that means "gap width"
+    # would be a category error, not evidence recovery.
+    supporting = {slot: h for slot, h in all_raw.items() if h.get("source", "gap_tracking") == "gap_tracking"}
+    if not supporting:
+        return None
 
     widths = [h["widthFraction"] for h in supporting.values()]
     centres = [h["centreFraction"] for h in supporting.values()]
@@ -93,8 +119,56 @@ def correspond_handle(
     # supporting view finds a separate near-centre thread for it (e.g.
     # back's handle is often None entirely), so this is None, not 0, when
     # nothing measured it, rather than silently defaulting to "no material".
-    material_widths = [h["materialWidthFraction"] for h in supporting.values() if h.get("materialWidthFraction") is not None]
-    material_centres = [h["materialCentreFraction"] for h in supporting.values() if h.get("materialCentreFraction") is not None]
+    # Phase 17 (Task 1/2): a source="split_event_recovery" view's OWN
+    # material measurement (unlike its absent gap measurement above) IS a
+    # genuine, if lower-confidence, observation of the handle's own
+    # material -- included here, separately from the gap fields, only when
+    # `use_recovered_material_evidence` opts in, AND only from front/back
+    # (_HEIGHT_AXIS_CONSISTENT_SLOTS -- the same views this pipeline
+    # already trusts as camera-reliable elsewhere). left/right/top/bottom
+    # are confirmed (Phase 9) non-orthographic, camera-uncertain views --
+    # a controlled test against the real fixture showed including left's
+    # own recovered measurement (0.1358, nearly 2x front's own 0.0274)
+    # pulls the blend to 0.0814 and REGRESSES every metric; restricting to
+    # front+back alone gives a more moderate 0.0543 -- absence of evidence
+    # from an unreliable view is not itself evidence to include it.
+    confirmed_material = {
+        slot: h for slot, h in all_raw.items()
+        if h.get("source", "gap_tracking") == "gap_tracking" and h.get("materialWidthFraction") is not None
+    }
+    confirmed_widths = [h["materialWidthFraction"] for h in confirmed_material.values()]
+    confirmed_width_estimate = sum(confirmed_widths) / len(confirmed_widths) if confirmed_widths else None
+
+    # Phase 17 (Task 8): a recovered (split_event_recovery) measurement is
+    # "likely", not "confirmed" -- it is the handle-tip's own parent blob
+    # BEFORE it has separated from the straps, so it can genuinely include
+    # some strap material and overestimate the handle's own width. Rather
+    # than trust it outright, it must first agree with the confirmed
+    # (gap_tracking) estimate within the same AGREEMENT_TOLERANCE this
+    # module uses everywhere else for "do two measurements describe the
+    # same real feature" -- measured on the real fixture: back's own
+    # recovered width (0.0811) disagrees with front's confirmed width
+    # (0.0274) by 66%, nearly double the tolerance, and INCLUDING it
+    # regardless measurably regressed every fidelity metric (see this
+    # function's own change history). Excluded when it fails this check;
+    # reported as evidence either way via rawEvidenceByView.
+    def _recovered_agrees_with_confirmed(h: dict[str, Any]) -> bool:
+        if confirmed_width_estimate is None or h.get("materialWidthFraction") is None:
+            return False
+        spread = abs(h["materialWidthFraction"] - confirmed_width_estimate) / max(h["materialWidthFraction"], confirmed_width_estimate, 1e-6)
+        return spread <= AGREEMENT_TOLERANCE
+
+    material_eligible = {
+        slot: h for slot, h in all_raw.items()
+        if h.get("source", "gap_tracking") == "gap_tracking"
+        or (
+            use_recovered_material_evidence
+            and slot in _HEIGHT_AXIS_CONSISTENT_SLOTS
+            and _recovered_agrees_with_confirmed(h)
+        )
+    }
+    material_widths = [h["materialWidthFraction"] for h in material_eligible.values() if h.get("materialWidthFraction") is not None]
+    material_centres = [h["materialCentreFraction"] for h in material_eligible.values() if h.get("materialCentreFraction") is not None]
     # Phase 15 (Task 1/2): the handle material's OWN peak height above the
     # strap tops -- a different physical quantity from heightAboveBodyFraction
     # above (that one measures the negative-space GAP's own depth before the
@@ -104,7 +178,7 @@ def correspond_handle(
     # meaning this is typically small/near-zero, not the ~16% the gap-depth
     # figure alone would suggest if mistakenly used for this purpose.
     material_heights = [
-        h["materialHeightAboveBodyFraction"] for h in supporting.values() if h.get("materialHeightAboveBodyFraction") is not None
+        h["materialHeightAboveBodyFraction"] for h in material_eligible.values() if h.get("materialHeightAboveBodyFraction") is not None
     ]
 
     width_fraction = sum(widths) / len(widths)
@@ -139,6 +213,13 @@ def correspond_handle(
         "sourceViews": sorted(supporting.keys()),
         "agreement": round(agreement, 4) if agreement is not None else None,
         "geometricRepresentation": representation,
+        # Phase 17 (Task 5): every view's OWN raw measurement, unblended,
+        # regardless of whether it was eligible to feed the estimate above
+        # -- so a caller can see exactly what each view independently
+        # reports (including a source="split_event_recovery" view that
+        # Phase 15/16 mode excludes from blending) rather than only the
+        # final averaged number.
+        "rawEvidenceByView": all_raw,
     }
 
 

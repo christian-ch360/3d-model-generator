@@ -329,6 +329,21 @@ export interface ReconstructionFidelity {
     score: number | null;
     reason?: string;
   };
+  /** Phase 17: decomposes WHERE handleShapeFidelity's own error comes
+   * from -- outer contour width, thickness/height, negative-space
+   * boundary, or attachment geometry -- so a low score can be traced to
+   * its real source rather than treated as one opaque number. */
+  handleContourBreakdown: {
+    components: {
+      outerContourWidth: number | null;
+      thicknessHeight: number | null;
+      negativeSpaceWidth: number | null;
+      negativeSpaceHeight: number | null;
+      attachmentGeometry: number | null;
+    };
+    dominantErrorSource: string | null;
+    reason?: string | null;
+  };
   /** 0-100. Composite of the five WEIGHTED sub-scores above (silhouette/
    * proportion/componentRecovery/surfaceFeatureRecovery/consistency) --
    * handle/strap/frontStructure recovery and the Phase 13/14/15 fidelity

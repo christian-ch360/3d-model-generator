@@ -69,6 +69,44 @@ def _overlaps(a: tuple[int, int], b: tuple[int, int]) -> bool:
     return a[0] <= b[1] and b[0] <= a[1]
 
 
+def _find_split_events(row_segments: list[list[tuple[int, int]]], bbox_w: int) -> list[dict[str, Any]]:
+    """Phase 17 (Task 2/3): finds every row where a SINGLE segment overlaps
+    TWO OR MORE segments in the next row -- a real, unambiguous parent blob
+    dividing into separate legs. The ordinary best-overlap thread-tracker
+    (used elsewhere in this module for straps/handle-material continuity)
+    only ever continues ONE child as "the same thread", silently discarding
+    the fact the other child(ren) came from that exact same parent -- this
+    is a SEPARATE, independent pass over the same row data specifically to
+    recover that discarded evidence, not a replacement for the tracker.
+
+    Confirmed against the real fixture: back.json's own row 1 is a single
+    6px-wide, near-centred blob; row 2 shows it has become two separate
+    legs. The parent's own row-1 width/position IS real handle-tip
+    evidence -- the current tracker just never reports it again once the
+    split happens. Front's own raw mask never exhibits this pattern (its
+    straps are already separate from row 1), which is exactly why front's
+    handle-material detection already worked and back's didn't."""
+    events: list[dict[str, Any]] = []
+    for row_index in range(len(row_segments) - 1):
+        this_row = row_segments[row_index]
+        next_row = row_segments[row_index + 1]
+        for parent in this_row:
+            children = [seg for seg in next_row if _overlaps(parent, seg)]
+            if len(children) >= 2:
+                width = parent[1] - parent[0] + 1
+                centre = (parent[0] + parent[1]) / 2 / bbox_w if bbox_w else 0.5
+                events.append(
+                    {
+                        "row": row_index,
+                        "parentSegment": list(parent),
+                        "childSegments": [list(c) for c in children],
+                        "widthFraction": round(width / bbox_w, 4) if bbox_w else 0.0,
+                        "centreFraction": round(centre, 4),
+                    }
+                )
+    return events
+
+
 def detect_protrusions(record: dict[str, Any]) -> dict[str, Any]:
     """Returns {straps: [...], handle: {...} | None} in the view's own
     bbox-normalized [0,1] frame -- reusable directly by the same alignment
@@ -237,6 +275,37 @@ def detect_protrusions(record: dict[str, Any]) -> dict[str, Any]:
     # loop's own TIP (the widest rows of that same thread are already
     # picked up by the gap-width profile below as it widens/merges).
     handle_material = min(handle_material_candidates, key=lambda c: c["widthFraction"]) if handle_material_candidates else None
+    handle_material_source = "thread" if handle_material is not None else None
+
+    # Phase 17 (Task 2/3): evidence recovery -- when the off-centre-thread
+    # method above found nothing (this view's own handle tip got absorbed
+    # into one of its two diverging legs before it could be classified as
+    # "not off-centre"; confirmed directly on the real fixture's back.json),
+    # recover the same measurement from the split-event pass instead. Only
+    # used as a FALLBACK, never overriding a thread-based measurement that
+    # already exists, and only when the recovered blob is itself handle-
+    # like (narrow, near-centre) -- a wide or off-centre split is a body
+    # seam or something else, not a handle tip.
+    if handle_material is None:
+        split_events = _find_split_events(row_segments, bbox_w)
+        candidates = [
+            e for e in split_events
+            if e["row"] <= 2
+            and e["widthFraction"] <= MAX_HANDLE_WIDTH_FRACTION
+            and abs(e["centreFraction"] - 0.5) <= 0.15
+        ]
+        if candidates:
+            earliest = min(candidates, key=lambda e: e["row"])
+            recovered_row = earliest["row"]
+            recovered_height_above_body_fraction = (
+                round(((max_row - recovered_row) / max_row) * TOP_REGION_FRACTION, 4) if max_row else 0.0
+            )
+            handle_material = {
+                "widthFraction": earliest["widthFraction"],
+                "centreFraction": earliest["centreFraction"],
+                "heightAboveBodyFraction": recovered_height_above_body_fraction,
+            }
+            handle_material_source = "split_event_recovery"
 
     # The handle is NOT tracked as its own thread: its silhouette splits
     # asymmetrically as it descends (confirmed on the real photos -- one
@@ -317,7 +386,33 @@ def detect_protrusions(record: dict[str, Any]) -> dict[str, Any]:
                 # handle material's own height) -- None when no separate
                 # thread was found for it.
                 "materialHeightAboveBodyFraction": handle_material["heightAboveBodyFraction"] if handle_material else None,
+                "source": "gap_tracking",
             }
+
+    # Phase 17 (Task 2/6): the gap-tracking path above can fail ENTIRELY
+    # (not just its materialWidthFraction sub-measurement) when the two
+    # "straps" it anchors on are themselves contaminated remnants of the
+    # same split blob (confirmed on the real fixture: back's own two
+    # thread anchors both derive from the SAME row-1 undivided blob, so
+    # `nearest()` finds the identical segment for both anchor columns at
+    # row 1 and the loop reads that as an immediate, spurious full merge
+    # before any real gap is ever measured -- this is exactly why back's
+    # handle came back None, not because back's photo lacks the evidence).
+    # When that happens, the split-event recovery above is the only
+    # surviving measurement of the handle's own material -- used directly,
+    # clearly labeled by its own provenance, not blended in as if it were
+    # gap-tracking evidence.
+    if handle is None and handle_material is not None and handle_material_source == "split_event_recovery":
+        handle = {
+            "widthFraction": handle_material["widthFraction"],
+            "heightAboveBodyFraction": handle_material["heightAboveBodyFraction"],
+            "centreFraction": handle_material["centreFraction"],
+            "widthProfile": [],
+            "materialWidthFraction": handle_material["widthFraction"],
+            "materialCentreFraction": handle_material["centreFraction"],
+            "materialHeightAboveBodyFraction": handle_material["heightAboveBodyFraction"],
+            "source": "split_event_recovery",
+        }
 
     return {
         "straps": [

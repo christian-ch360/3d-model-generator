@@ -36,9 +36,11 @@ export default function GeneratePage() {
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [viewerStatus, setViewerStatus] = useState<ViewerStatus>("idle");
   const [viewerError, setViewerError] = useState<string | null>(null);
-  // Phase 16: an isolated A/B experiment against the Phase 15 control --
-  // unchecked (the default) reproduces Phase 15 exactly.
-  const [phase16Enabled, setPhase16Enabled] = useState(false);
+  // Phase 16/17: isolated A/B experiments against the Phase 15 control --
+  // "phase15_symmetric" (the default) reproduces Phase 15 exactly.
+  const [assemblyMode, setAssemblyMode] = useState<
+    "phase15_symmetric" | "phase16_confidence_gated" | "phase17_handle_evidence"
+  >("phase15_symmetric");
 
   const providedRequiredCount = REQUIRED_VIEW_SLOTS.filter((slot) => files[slot]).length;
   const canBuild = providedRequiredCount === REQUIRED_VIEW_SLOTS.length;
@@ -75,7 +77,7 @@ export default function GeneratePage() {
         const file = files[slot];
         if (file) formData.set(slot, file);
       }
-      if (phase16Enabled) formData.set("assemblyMode", "phase16_confidence_gated");
+      if (assemblyMode !== "phase15_symmetric") formData.set("assemblyMode", assemblyMode);
       const res = await fetch("/api/products/generate", { method: "POST", body: formData });
       if (!res.ok) {
         const body = await res.json().catch(() => null);
@@ -231,12 +233,16 @@ export default function GeneratePage() {
 
           <div className="mt-6 flex flex-col items-center gap-2">
             <label className="flex items-center gap-2 text-[11px] text-[var(--secondary)]">
-              <input
-                type="checkbox"
-                checked={phase16Enabled}
-                onChange={(e) => setPhase16Enabled(e.target.checked)}
-              />
-              Phase 16 experimental: confidence-gated asymmetric assembly (default is Phase 15)
+              Assembly mode (experimental):
+              <select
+                value={assemblyMode}
+                onChange={(e) => setAssemblyMode(e.target.value as typeof assemblyMode)}
+                className="border border-[var(--border)] bg-[var(--background)] px-1 py-0.5 text-[11px]"
+              >
+                <option value="phase15_symmetric">Phase 15 (default)</option>
+                <option value="phase16_confidence_gated">Phase 16: confidence-gated asymmetric assembly</option>
+                <option value="phase17_handle_evidence">Phase 17: handle material evidence recovery</option>
+              </select>
             </label>
             <button
               type="button"
@@ -555,6 +561,14 @@ export default function GeneratePage() {
                       {result.reconstructionFidelity.topResolutionGain.score == null
                         ? result.reconstructionFidelity.topResolutionGain.reason ?? "n/a"
                         : `${(result.reconstructionFidelity.topResolutionGain.score * 100).toFixed(1)}%`}
+                    </li>
+                    <li>
+                      Handle error breakdown (dominant:{" "}
+                      {result.reconstructionFidelity.handleContourBreakdown.dominantErrorSource ?? "n/a"}):{" "}
+                      {Object.entries(result.reconstructionFidelity.handleContourBreakdown.components)
+                        .filter(([, v]) => v != null)
+                        .map(([k, v]) => `${k}=${((v as number) * 100).toFixed(0)}%`)
+                        .join(", ") || "n/a"}
                     </li>
                   </ul>
                 </div>

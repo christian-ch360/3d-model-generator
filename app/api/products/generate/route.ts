@@ -103,11 +103,14 @@ function extractPHashDigits(rawStdout: string): string | null {
 export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGenerationResult>> {
   const formData = await req.formData();
 
-  // Phase 16 A/B flag: an isolated experiment against the Phase 15 control.
-  // Omitting this field (the normal request path) reproduces Phase 15
-  // exactly -- see carve_hull.py's own --assembly-mode default.
+  // Phase 16/17 A/B flags: isolated experiments against the Phase 15
+  // control. Omitting this field (the normal request path) reproduces
+  // Phase 15 exactly -- see carve_hull.py's own --assembly-mode default.
   const assemblyModeField = formData.get("assemblyMode");
-  const assemblyMode = assemblyModeField === "phase16_confidence_gated" ? "phase16_confidence_gated" : "phase15_symmetric";
+  const assemblyMode =
+    assemblyModeField === "phase16_confidence_gated" || assemblyModeField === "phase17_handle_evidence"
+      ? assemblyModeField
+      : "phase15_symmetric";
 
   const provided: Partial<Record<ViewSlot, { file: File; bytes: Buffer }>> = {};
   for (const slot of ALL_VIEW_SLOTS) {
