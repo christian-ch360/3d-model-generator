@@ -382,6 +382,74 @@ export default function GeneratePage() {
                 </div>
               )}
 
+              {/* Phase 23: automatic view orientation diagnostics -- present only when the
+                  request came in through the zero-configuration ("photos" field) path;
+                  the named-slot debug path (this page's own uploader) never populates
+                  this, since every slot is already explicitly labeled. Shown here anyway
+                  (rather than only in a hypothetical separate tool) because this whole
+                  page IS the designated debug surface (Task 12) -- production /generate
+                  never renders any of this. */}
+              {result?.viewClassification?.orientationDiagnostics && (() => {
+                const od = result.viewClassification.orientationDiagnostics;
+                return (
+                  <div className="mt-4 border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
+                    <p className="text-[12px] font-medium text-[var(--foreground)]">View orientation (Phase 23)</p>
+                    <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--secondary)]">
+                      Standing (front/back/left/right candidates): {result.viewClassification.standingCount} · Flat
+                      (top/bottom candidates): {result.viewClassification.flatCount}
+                    </p>
+                    {od.standingPairing && (
+                      <div className="mt-2">
+                        <p className="text-[11px] font-medium text-[var(--foreground)]">Standing-pair identification</p>
+                        <p className="text-[11.5px] leading-relaxed text-[var(--secondary)]">
+                          Method: {od.standingPairing.method ?? "n/a"}
+                          {od.standingPairing.marginOverNextBest != null &&
+                            ` · margin over next-best partition: ${od.standingPairing.marginOverNextBest}`}
+                          {od.standingPairing.ambiguous && " · AMBIGUOUS (close call)"}
+                        </p>
+                        {od.standingPairing.partitions?.length > 0 && (
+                          <ul className="mt-1 space-y-0.5 text-[11px] leading-relaxed text-[var(--secondary)]">
+                            {od.standingPairing.partitions.map((p, i) => (
+                              <li key={i}>
+                                {i === 0 ? "chosen -> " : "alternative -> "}
+                                pairs {JSON.stringify(p.pairs)}, IoU {JSON.stringify(p.iou)}, total {p.total}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                        {od.standingPairing.axisLabeling && (
+                          <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--secondary)]">
+                            Front/back vs left/right labeling: {od.standingPairing.axisLabeling.method ?? "n/a"}
+                            {od.standingPairing.axisLabeling.hypotheses?.length > 0 &&
+                              ` · hypotheses: ${JSON.stringify(od.standingPairing.axisLabeling.hypotheses)}`}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                    {od.topBottom && (
+                      <div className="mt-2">
+                        <p className="text-[11px] font-medium text-[var(--foreground)]">Top/bottom disambiguation</p>
+                        <p className="text-[11.5px] leading-relaxed text-[var(--secondary)]">
+                          Method: {od.topBottom.method ?? "n/a"}
+                          {od.topBottom.ambiguous && " · AMBIGUOUS (no differentiating evidence)"}
+                        </p>
+                        {od.topBottom.supportingCues?.length > 0 && (
+                          <ul className="mt-1 list-disc pl-4 text-[11px] leading-relaxed text-[var(--secondary)]">
+                            {od.topBottom.supportingCues.map((cue, i) => (
+                              <li key={i}>{cue}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+                    <p className="mt-2 text-[11px] leading-relaxed text-[var(--secondary)]">
+                      Resulting internal slot ordering (canonical slot -&gt; uploaded-photo index):{" "}
+                      {JSON.stringify(result.viewClassification.slots)}
+                    </p>
+                  </div>
+                );
+              })()}
+
               {result?.alignment && (
                 <div className="mt-4">
                   <div className="border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">

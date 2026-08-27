@@ -14,6 +14,7 @@ import type {
   MeshSmoothingSummary,
   MeshValidation,
   MultiViewGenerationResult,
+  OrientationDiagnostics,
   ReconstructionFidelity,
   ViewClassificationResult,
   ViewSilhouette,
@@ -172,6 +173,7 @@ async function classifyUploadedPhotos(
       flatCount: number;
       sufficientForReconstruction: boolean;
       warnings: string[];
+      orientationDiagnostics?: OrientationDiagnostics;
     };
     try {
       parsed = JSON.parse(classifyRun.stdout);
@@ -183,7 +185,12 @@ async function classifyUploadedPhotos(
     // in the order they were passed to classify_views.py), not the
     // original photos[] index -- remap through the parallel array built
     // above, since photos that failed extraction were skipped and would
-    // otherwise shift every later index out of alignment.
+    // otherwise shift every later index out of alignment. Phase 23's
+    // orientationDiagnostics' own internal photo indexes are relative to
+    // silhouettePaths (not remapped to the original upload position) --
+    // acceptable for a debug-only diagnostic field never shown to
+    // customers; the `slots` mapping actually used for reconstruction IS
+    // correctly remapped above, which is what matters functionally.
     const slots: Partial<Record<ViewSlot, number>> = {};
     for (const [slot, position] of Object.entries(parsed.slots)) {
       slots[slot as ViewSlot] = originalIndexBySilhouettePosition[position];
@@ -199,6 +206,7 @@ async function classifyUploadedPhotos(
         flatCount: parsed.flatCount,
         sufficientForReconstruction: parsed.sufficientForReconstruction,
         warnings: parsed.warnings,
+        orientationDiagnostics: parsed.orientationDiagnostics,
       },
     };
   } finally {

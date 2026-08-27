@@ -478,6 +478,37 @@ export type MultiViewGenerationStage =
  * exactly what the backend decided and why. `slots` maps a canonical
  * slot name to the INDEX of the uploaded photo (in the order the user
  * selected them) that was assigned to it. */
+/** Phase 23: the evidence behind the top/bottom and front/back-vs-left/
+ * right-pairing decisions -- purely diagnostic, surfaced only in
+ * /debug/reconstruction, never rendered on the production /generate page.
+ * See classify_views.py's own docstring for what each signal is (directly
+ * measured, derived, or a disclosed arbitrary convention) and its
+ * category. */
+export interface OrientationDiagnostics {
+  standingPairing: {
+    method: string | null;
+    partitions: { pairs: [number, number][]; iou: [number, number]; total: number }[];
+    chosenPartition: { pairs: [number, number][]; iou: [number, number]; total: number } | null;
+    marginOverNextBest?: number;
+    ambiguous: boolean;
+    /** Phase 23: which of the two identified opposing pairs is called
+     * "front/back" vs "left/right" -- cross-checked against the top
+     * view's own measured ratio when available (see classify_views.py's
+     * _choose_axis_labels), otherwise a disclosed upload-order fallback. */
+    axisLabeling?: {
+      method: string | null;
+      topViewRatio?: number;
+      hypotheses: { frontBackPair: number[]; voxelRatio: number; disagreementVsTop: number }[];
+      chosenHypothesis: { frontBackPair: number[]; voxelRatio: number; disagreementVsTop: number } | null;
+    };
+  };
+  topBottom: {
+    method: string | null;
+    supportingCues: string[];
+    ambiguous: boolean;
+  };
+}
+
 export interface ViewClassificationResult {
   slots: Partial<Record<ViewSlot, number>>;
   unassignedPhotoIndexes: number[];
@@ -485,6 +516,8 @@ export interface ViewClassificationResult {
   flatCount: number;
   sufficientForReconstruction: boolean;
   warnings: string[];
+  /** Present only on the zero-configuration path -- see OrientationDiagnostics. */
+  orientationDiagnostics?: OrientationDiagnostics;
 }
 
 export interface MultiViewGenerationResult {
