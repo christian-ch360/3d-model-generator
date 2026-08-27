@@ -510,6 +510,40 @@ export interface OrientationDiagnostics {
   };
 }
 
+/** Phase 30: one uploaded photo's own measurements, recorded regardless of
+ * whether it ended up used -- built so a "customer says N valid-looking
+ * photos were rejected" report can be answered with the exact per-photo
+ * evidence (bucket, measurement, why discarded) instead of re-deriving it
+ * from scratch each time. Purely diagnostic -- never rendered on
+ * /generate, never fed back into any classification decision. */
+export interface PhotoDiagnosticEntry {
+  photoIndex: number;
+  filename: string;
+  mimeType: string;
+  byteSize: number;
+  decoded: boolean;
+  silhouetteFailureReason?: string | null;
+  bbox?: { x: number; y: number; width: number; height: number } | null;
+  bboxNormalized?: { x: number; y: number; width: number; height: number } | null;
+  aspectRatio?: number | null;
+  foregroundCoverage?: number | null;
+  centroidNormalized?: { x: number; y: number } | null;
+  sourceWidth?: number | null;
+  sourceHeight?: number | null;
+  silhouetteWarnings?: string[];
+  orientationAngleFromVertical?: number | null;
+  elongation?: number | null;
+  strapCount?: number | null;
+  handlePresent?: boolean | null;
+  protrusionScore?: number | null;
+  duplicateSignatureHash?: number | null;
+  bucket?: "standing" | "flat" | null;
+  retained?: boolean | null;
+  discarded?: boolean | null;
+  discardReason?: string | null;
+  assignedSlot?: ViewSlot | null;
+}
+
 export interface ViewClassificationResult {
   slots: Partial<Record<ViewSlot, number>>;
   unassignedPhotoIndexes: number[];
@@ -527,6 +561,9 @@ export interface ViewClassificationResult {
   warnings: string[];
   /** Present only on the zero-configuration path -- see OrientationDiagnostics. */
   orientationDiagnostics?: OrientationDiagnostics;
+  /** Phase 30: per-photo diagnostic trace, in upload order -- see
+   * PhotoDiagnosticEntry. Present only on the zero-configuration path. */
+  perPhotoDiagnostics?: PhotoDiagnosticEntry[];
 }
 
 export interface MultiViewGenerationResult {
@@ -534,6 +571,13 @@ export interface MultiViewGenerationResult {
    * slot order -- empty string when the request never got past the
    * missing-required-views check (no job directory was created). */
   generationId: string;
+  /** Phase 30: temporary per-request diagnostic identifier ("ZR-XXXXXXXX"),
+   * present only on the zero-configuration upload path -- correlates this
+   * response with the matching server-stdout trace line
+   * ("[generate] ZR-XXXXXXXX ..."). Diagnostic infrastructure only: never
+   * rendered on /generate, and safe to remove once this investigation's
+   * follow-up work is done. */
+  diagnosticId?: string;
   stage: MultiViewGenerationStage;
   message: string;
   viewsProvided: ViewSlot[];

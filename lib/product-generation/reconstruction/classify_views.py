@@ -238,6 +238,40 @@ def _bool_grid_signature(record: dict[str, Any], mask_size: int = MASK_SIZE) -> 
     return tuple(tuple(row) for row in crop_and_resample_bool_grid(record, mask_size))
 
 
+def _photo_diagnostic_entry(photo: dict[str, Any], bucket: str) -> dict[str, Any]:
+    """Phase 30: a single photo's own classification-layer measurements,
+    computed once per uploaded photo regardless of whether it ends up
+    used -- so a future "customer says N valid-looking photos were
+    rejected" report can be answered with concrete per-photo evidence
+    (bucket, why, which measurement) instead of re-deriving it from
+    scratch. Purely diagnostic: nothing here feeds back into any
+    classification decision -- it OBSERVES the same signals
+    classify_bucket/_protrusion_score/_bool_grid_signature already
+    compute for production use, it does not add a new one."""
+    record = photo["record"]
+    bbox = record["bboxNormalized"]
+    signal = _principal_axis_signal(record)
+    protrusions = detect_protrusions(record)
+    return {
+        "photoIndex": photo["photoIndex"],
+        "bbox": record.get("bbox"),
+        "bboxNormalized": bbox,
+        "aspectRatio": record.get("aspectRatio"),
+        "foregroundCoverage": record.get("foregroundCoverage"),
+        "centroidNormalized": record.get("centroidNormalized"),
+        "sourceWidth": record.get("sourceWidth"),
+        "sourceHeight": record.get("sourceHeight"),
+        "silhouetteWarnings": record.get("warnings", []),
+        "orientationAngleFromVertical": signal[1] if signal else None,
+        "elongation": signal[0] if signal else None,
+        "strapCount": len(protrusions["straps"]),
+        "handlePresent": protrusions["handle"] is not None,
+        "protrusionScore": len(protrusions["straps"]) + (1 if protrusions["handle"] is not None else 0),
+        "duplicateSignatureHash": hash(_bool_grid_signature(record)),
+        "bucket": bucket,
+    }
+
+
 def _disambiguate_top_bottom(flat: list[dict[str, Any]]) -> tuple[dict[str, int], dict[str, Any]]:
     """Phase 27: a customer may reasonably upload MORE than 2 flat-bucket
     photos (top, bottom, an underside close-up, an angled-flat shot) --
@@ -593,9 +627,15 @@ def assign_slots(photos_in_order: list[dict[str, Any]]) -> dict[str, Any]:
     order behavior, never a hard error)."""
     standing: list[dict[str, Any]] = []
     flat: list[dict[str, Any]] = []
+    per_photo_diagnostics: dict[int, dict[str, Any]] = {}
     for photo in photos_in_order:
         bucket = classify_bucket(photo["record"]["bboxNormalized"], photo["record"])
         (standing if bucket == "standing" else flat).append(photo)
+        # Phase 30: recorded for EVERY photo, regardless of bucket or
+        # eventual selection -- diagnostic only (see _photo_diagnostic_
+        # entry's own docstring); retained/discarded is filled in below,
+        # once the final slot assignment is known.
+        per_photo_diagnostics[photo["photoIndex"]] = _photo_diagnostic_entry(photo, bucket)
 
     # Top/bottom resolved FIRST: the standing-pair axis-labeling
     # disambiguation (front/back vs left/right) cross-checks against the
@@ -630,6 +670,34 @@ def assign_slots(photos_in_order: list[dict[str, Any]]) -> dict[str, Any]:
     if unassigned:
         warnings.append(f"{len(unassigned)} photo(s) were not used (more were supplied than the pipeline currently uses per category)")
 
+    # Phase 30: finalize each photo's diagnostic entry now that the slot
+    # assignment is known -- retained (which slot), or discarded (and,
+    # where determinable, why): excluded by best-of-N standing selection,
+    # excluded as a flat-bucket runner-up, an exact duplicate collapsed
+    # into another photo, or simply not needed once required slots were
+    # already filled.
+    slot_by_index = {idx: slot for slot, idx in slots.items()}
+    for photo_idx, entry in per_photo_diagnostics.items():
+        if photo_idx in slot_by_index:
+            entry["retained"] = True
+            entry["discarded"] = False
+            entry["discardReason"] = None
+            entry["assignedSlot"] = slot_by_index[photo_idx]
+        else:
+            entry["retained"] = False
+            entry["discarded"] = True
+            entry["assignedSlot"] = None
+            if entry["bucket"] == "standing":
+                entry["discardReason"] = (
+                    "excluded by best-of-N standing-candidate selection (a better-matching opposing pair "
+                    "was available among the other uploaded photos)"
+                )
+            else:
+                entry["discardReason"] = (
+                    "excluded as a flat-bucket runner-up (lower strap/handle protrusion evidence, or an "
+                    "exact duplicate of the photo chosen as top/bottom)"
+                )
+
     return {
         "slots": slots,
         "unassignedPhotoIndexes": unassigned,
@@ -641,6 +709,7 @@ def assign_slots(photos_in_order: list[dict[str, Any]]) -> dict[str, Any]:
             "standingPairing": standing_diag,
             "topBottom": flat_diag,
         },
+        "perPhotoDiagnostics": [per_photo_diagnostics[p["photoIndex"]] for p in photos_in_order],
     }
 
 

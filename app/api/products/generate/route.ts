@@ -15,6 +15,7 @@ import type {
   MeshValidation,
   MultiViewGenerationResult,
   OrientationDiagnostics,
+  PhotoDiagnosticEntry,
   ReconstructionFidelity,
   ViewClassificationResult,
   ViewSilhouette,
@@ -111,7 +112,19 @@ const EMPTY_CLASSIFICATION: ViewClassificationResult = {
   flatCount: 0,
   sufficientForReconstruction: false,
   warnings: [],
+  perPhotoDiagnostics: [],
 };
+
+/** Phase 30: a short, request-scoped diagnostic identifier for the zero-
+ * config path -- correlates the server-stdout trace for one request with
+ * the (never customer-rendered) `diagnosticId` field in that same
+ * request's JSON response, so a "customer says N valid photos were
+ * rejected" report can be tied back to its exact server-side trace
+ * without needing to reproduce it live. Temporary investigative
+ * infrastructure (Phase 30), not a permanent product feature. */
+function makeDiagnosticId(): string {
+  return `ZR-${randomUUID().replace(/-/g, "").slice(0, 8).toUpperCase()}`;
+}
 
 /** Phase 22B: the zero-configuration upload path. The user supplies photos
  * with no per-view labeling at all; this classifies each one into the
@@ -131,7 +144,8 @@ const EMPTY_CLASSIFICATION: ViewClassificationResult = {
  * amount of duplicate work for leaving that existing loop completely
  * untouched. */
 async function classifyUploadedPhotos(
-  photos: File[]
+  photos: File[],
+  diagnosticId: string
 ): Promise<{ slots: Partial<Record<ViewSlot, number>>; diagnostics: ViewClassificationResult }> {
   const scratchDir = path.join(os.tmpdir(), `product-customizer-classify-${randomUUID()}`);
   await mkdir(scratchDir, { recursive: true });
@@ -147,6 +161,12 @@ async function classifyUploadedPhotos(
     // file was the actual problem. Tracked explicitly now so the two
     // cases can be told apart (see the POST handler's message selection).
     const failedPhotoIndexes: number[] = [];
+    // Phase 30: one entry per uploaded photo, in upload order, regardless
+    // of outcome -- filled in with silhouette-derived measurements below
+    // once classify_views.py's own perPhotoDiagnostics are available (for
+    // photos that decoded fine), or left with decoded:false and the
+    // extraction failure reason (for photos that didn't).
+    const fileMetaByIndex: PhotoDiagnosticEntry[] = [];
 
     for (let i = 0; i < photos.length; i++) {
       const file = photos[i];
@@ -158,18 +178,35 @@ async function classifyUploadedPhotos(
       if (run.status === 0 && existsSync(silPath)) {
         silhouettePaths.push(silPath);
         originalIndexBySilhouettePosition.push(i);
+        fileMetaByIndex[i] = {
+          photoIndex: i,
+          filename: file.name,
+          mimeType: file.type || "unknown",
+          byteSize: file.size,
+          decoded: true,
+        };
       } else {
         failedPhotoIndexes.push(i);
+        fileMetaByIndex[i] = {
+          photoIndex: i,
+          filename: file.name,
+          mimeType: file.type || "unknown",
+          byteSize: file.size,
+          decoded: false,
+          silhouetteFailureReason: (run.stderr || run.stdout || "extract_silhouette.py failed").trim().slice(0, 500),
+        };
       }
     }
 
     if (silhouettePaths.length === 0) {
-      return { slots: {}, diagnostics: { ...EMPTY_CLASSIFICATION, failedPhotoIndexes } };
+      console.log(`[generate] ${diagnosticId}: every uploaded photo failed extract_silhouette.py`, JSON.stringify(fileMetaByIndex));
+      return { slots: {}, diagnostics: { ...EMPTY_CLASSIFICATION, failedPhotoIndexes, perPhotoDiagnostics: fileMetaByIndex } };
     }
 
     const classifyRun = runPython(RECON_ROOT, "classify_views.py", ["--silhouettes", ...silhouettePaths, "--json"]);
     if (classifyRun.status !== 0) {
-      return { slots: {}, diagnostics: { ...EMPTY_CLASSIFICATION, failedPhotoIndexes } };
+      console.log(`[generate] ${diagnosticId}: classify_views.py exited non-zero:`, classifyRun.stderr || classifyRun.stdout);
+      return { slots: {}, diagnostics: { ...EMPTY_CLASSIFICATION, failedPhotoIndexes, perPhotoDiagnostics: fileMetaByIndex } };
     }
 
     let parsed: {
@@ -180,11 +217,13 @@ async function classifyUploadedPhotos(
       sufficientForReconstruction: boolean;
       warnings: string[];
       orientationDiagnostics?: OrientationDiagnostics;
+      perPhotoDiagnostics?: PhotoDiagnosticEntry[];
     };
     try {
       parsed = JSON.parse(classifyRun.stdout);
     } catch {
-      return { slots: {}, diagnostics: EMPTY_CLASSIFICATION };
+      console.log(`[generate] ${diagnosticId}: classify_views.py output could not be parsed:`, classifyRun.stdout?.slice(0, 500));
+      return { slots: {}, diagnostics: { ...EMPTY_CLASSIFICATION, perPhotoDiagnostics: fileMetaByIndex } };
     }
 
     // `parsed.slots` maps slot -> POSITION within silhouettePaths (0-based,
@@ -203,6 +242,17 @@ async function classifyUploadedPhotos(
     }
     const unassignedPhotoIndexes = parsed.unassignedPhotoIndexes.map((pos) => originalIndexBySilhouettePosition[pos]);
 
+    // Phase 30: merge classify_views.py's own per-photo measurements
+    // (position-indexed, same remap as slots above) onto the file-level
+    // metadata already captured, producing one complete, original-upload-
+    // order diagnostic array. A failed-extraction photo keeps its
+    // decoded:false entry untouched (classify_views.py never saw it).
+    (parsed.perPhotoDiagnostics ?? []).forEach((entry, position) => {
+      const originalIndex = originalIndexBySilhouettePosition[position];
+      fileMetaByIndex[originalIndex] = { ...fileMetaByIndex[originalIndex], ...entry, photoIndex: originalIndex };
+    });
+    const perPhotoDiagnostics = photos.map((_, i) => fileMetaByIndex[i]);
+
     return {
       slots,
       diagnostics: {
@@ -214,6 +264,7 @@ async function classifyUploadedPhotos(
         sufficientForReconstruction: parsed.sufficientForReconstruction,
         warnings: parsed.warnings,
         orientationDiagnostics: parsed.orientationDiagnostics,
+        perPhotoDiagnostics,
       },
     };
   } finally {
@@ -266,6 +317,13 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
 
   const provided: Partial<Record<ViewSlot, { file: File; bytes: Buffer }>> = {};
 
+  // Phase 30: a short, request-scoped id (see makeDiagnosticId's own
+  // docstring) generated for every request but only actually threaded
+  // through and logged on the zero-config path below -- the debug/
+  // named-slot path already has full per-slot visibility, so it isn't
+  // needed there.
+  const diagnosticId = makeDiagnosticId();
+
   // Phase 22B: two upload contracts share this one endpoint. The ordinary
   // customer workflow (app/generate/page.tsx) sends unlabeled photos under
   // a single "photos" field and lets the backend decide which is which
@@ -279,7 +337,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
   let viewClassification: ViewClassificationResult | undefined;
 
   if (!namedSlotProvided && genericPhotos.length > 0) {
-    const classification = await classifyUploadedPhotos(genericPhotos);
+    const classification = await classifyUploadedPhotos(genericPhotos, diagnosticId);
     viewClassification = classification.diagnostics;
     for (const slot of ALL_VIEW_SLOTS) {
       const idx = classification.slots[slot];
@@ -288,16 +346,18 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
         provided[slot] = { file, bytes: Buffer.from(await file.arrayBuffer()) };
       }
     }
-    // Phase 26: server-only diagnostic log for the zero-configuration
+    // Phase 26/30: server-only diagnostic log for the zero-configuration
     // path -- never sent to the client, but visible in the dev server's
     // own stdout for diagnosing a case like "customer says they uploaded
     // 6 valid photos but got an insufficient-photos message" without
-    // needing to reproduce it live. Covers exactly what such an
-    // investigation needs: how many files came in, how the classifier
-    // split them, which (if any) failed processing outright, and the
-    // final canonical mapping.
+    // needing to reproduce it live. Phase 30 adds the request's
+    // diagnosticId (so this line can be found from a matching customer
+    // report) and the FULL per-photo trace -- every measurement that went
+    // into the standingCount/flatCount below, not just the final tallies,
+    // so "classification failed" is never the end of the trace: which
+    // photo, what it measured, and why is always right here.
     console.log(
-      "[generate] zero-config classification:",
+      `[generate] ${diagnosticId}:`,
       JSON.stringify({
         uploadedCount: genericPhotos.length,
         fileTypes: genericPhotos.map((f) => f.type || "unknown"),
@@ -307,6 +367,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
         unassignedPhotoIndexes: viewClassification.unassignedPhotoIndexes,
         canonicalSlots: viewClassification.slots,
         sufficientForReconstruction: viewClassification.sufficientForReconstruction,
+        perPhotoDiagnostics: viewClassification.perPhotoDiagnostics,
       })
     );
   } else {
@@ -352,6 +413,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
     }
     return NextResponse.json({
       generationId: "",
+      diagnosticId,
       stage: "awaiting-views",
       message,
       viewClassification,
@@ -977,6 +1039,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
 
   return NextResponse.json({
     generationId,
+    diagnosticId,
     stage: "mesh-smoothed",
     message:
       `A visual-hull mesh was carved from ${hull.viewAxes.join("+")} views (${hull.triangleCount} triangles, ` +
