@@ -106,6 +106,7 @@ function extractPHashDigits(rawStdout: string): string | null {
 const EMPTY_CLASSIFICATION: ViewClassificationResult = {
   slots: {},
   unassignedPhotoIndexes: [],
+  failedPhotoIndexes: [],
   standingCount: 0,
   flatCount: 0,
   sufficientForReconstruction: false,
@@ -137,6 +138,15 @@ async function classifyUploadedPhotos(
   try {
     const silhouettePaths: string[] = [];
     const originalIndexBySilhouettePosition: number[] = [];
+    // Phase 26: a photo that fails silhouette extraction here (an
+    // unreadable/corrupt file, or one with no usable foreground) used to
+    // vanish from classification with no distinguishable trace -- if that
+    // dropped the standing count below 4, the customer saw the SAME
+    // "add a few more photos" message as a genuine insufficient-imagery
+    // case, even though they'd uploaded enough photos and one specific
+    // file was the actual problem. Tracked explicitly now so the two
+    // cases can be told apart (see the POST handler's message selection).
+    const failedPhotoIndexes: number[] = [];
 
     for (let i = 0; i < photos.length; i++) {
       const file = photos[i];
@@ -148,22 +158,18 @@ async function classifyUploadedPhotos(
       if (run.status === 0 && existsSync(silPath)) {
         silhouettePaths.push(silPath);
         originalIndexBySilhouettePosition.push(i);
+      } else {
+        failedPhotoIndexes.push(i);
       }
-      // A photo that fails silhouette extraction here contributes nothing
-      // to classification -- it simply isn't a candidate for any slot. It
-      // is not silently lost from the user's perspective: it never reaches
-      // a slot, so it can never be reported as an admitted/rejected view
-      // either, which is the correct behavior for something extract_
-      // silhouette.py itself could not process.
     }
 
     if (silhouettePaths.length === 0) {
-      return { slots: {}, diagnostics: EMPTY_CLASSIFICATION };
+      return { slots: {}, diagnostics: { ...EMPTY_CLASSIFICATION, failedPhotoIndexes } };
     }
 
     const classifyRun = runPython(RECON_ROOT, "classify_views.py", ["--silhouettes", ...silhouettePaths, "--json"]);
     if (classifyRun.status !== 0) {
-      return { slots: {}, diagnostics: EMPTY_CLASSIFICATION };
+      return { slots: {}, diagnostics: { ...EMPTY_CLASSIFICATION, failedPhotoIndexes } };
     }
 
     let parsed: {
@@ -202,6 +208,7 @@ async function classifyUploadedPhotos(
       diagnostics: {
         slots: Object.fromEntries(Object.entries(slots).map(([k, v]) => [k, v as number])),
         unassignedPhotoIndexes,
+        failedPhotoIndexes,
         standingCount: parsed.standingCount,
         flatCount: parsed.flatCount,
         sufficientForReconstruction: parsed.sufficientForReconstruction,
@@ -281,6 +288,27 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
         provided[slot] = { file, bytes: Buffer.from(await file.arrayBuffer()) };
       }
     }
+    // Phase 26: server-only diagnostic log for the zero-configuration
+    // path -- never sent to the client, but visible in the dev server's
+    // own stdout for diagnosing a case like "customer says they uploaded
+    // 6 valid photos but got an insufficient-photos message" without
+    // needing to reproduce it live. Covers exactly what such an
+    // investigation needs: how many files came in, how the classifier
+    // split them, which (if any) failed processing outright, and the
+    // final canonical mapping.
+    console.log(
+      "[generate] zero-config classification:",
+      JSON.stringify({
+        uploadedCount: genericPhotos.length,
+        fileTypes: genericPhotos.map((f) => f.type || "unknown"),
+        standingCount: viewClassification.standingCount,
+        flatCount: viewClassification.flatCount,
+        failedPhotoIndexes: viewClassification.failedPhotoIndexes,
+        unassignedPhotoIndexes: viewClassification.unassignedPhotoIndexes,
+        canonicalSlots: viewClassification.slots,
+        sufficientForReconstruction: viewClassification.sufficientForReconstruction,
+      })
+    );
   } else {
     for (const slot of ALL_VIEW_SLOTS) {
       const entry = formData.get(slot);
@@ -297,9 +325,31 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
     // Plain-language message on the zero-configuration path (Task 5) --
     // the technical per-slot phrasing is preserved for the debug/research
     // path, where naming the exact missing slot is the more useful signal.
-    const message = viewClassification
-      ? "Add a few more photos from different angles to build the 3D model."
-      : `Missing required view(s): ${missingRequired.join(", ")}. Front, back, left, and right are all required.`;
+    //
+    // Phase 26: the zero-configuration path used to collapse two very
+    // different situations into the same "add a few more photos" message:
+    // (a) the customer genuinely didn't supply enough usable side-profile
+    // imagery, and (b) every photo they uploaded WAS read fine except one
+    // or more that classify_views.py's pre-pass couldn't process at all
+    // (an unreadable/corrupt file, or one with no detectable foreground).
+    // A customer who uploaded six valid-looking photos and hit case (b)
+    // saw the same "add more photos" message as case (a), which reads as
+    // wrong -- they didn't need MORE photos, one of the ones they gave
+    // needed to be replaced. Distinguished explicitly here using the
+    // `failedPhotoIndexes` diagnostic (Task: "INVALID/UNREADABLE FILES ->
+    // friendly request to upload valid photos" as its own outcome,
+    // separate from "TOO FEW PHOTOS").
+    let message: string;
+    if (!viewClassification) {
+      message = `Missing required view(s): ${missingRequired.join(", ")}. Front, back, left, and right are all required.`;
+    } else if (viewClassification.failedPhotoIndexes.length > 0) {
+      message =
+        viewClassification.failedPhotoIndexes.length === 1
+          ? "One of your photos couldn't be processed. Please try a clearer, well-lit photo instead."
+          : `${viewClassification.failedPhotoIndexes.length} of your photos couldn't be processed. Please try clearer, well-lit photos instead.`;
+    } else {
+      message = "Please upload a few more photos from different angles to build the 3D model.";
+    }
     return NextResponse.json({
       generationId: "",
       stage: "awaiting-views",

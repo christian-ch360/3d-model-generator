@@ -512,6 +512,14 @@ export interface OrientationDiagnostics {
 export interface ViewClassificationResult {
   slots: Partial<Record<ViewSlot, number>>;
   unassignedPhotoIndexes: number[];
+  /** Phase 26: indexes (in upload order) of photos that failed the
+   * classification pre-pass entirely (extract_silhouette.py could not
+   * process the file -- unreadable, corrupt, or no usable foreground) --
+   * distinct from `unassignedPhotoIndexes` (photos that WERE classified
+   * but weren't needed). A non-empty list here is why route.ts shows an
+   * "some photos couldn't be processed" message instead of "add more
+   * photos" when standingCount ends up below 4 for this reason. */
+  failedPhotoIndexes: number[];
   standingCount: number;
   flatCount: number;
   sufficientForReconstruction: boolean;
