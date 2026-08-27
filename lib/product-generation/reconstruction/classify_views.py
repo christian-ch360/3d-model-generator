@@ -70,6 +70,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -112,21 +113,85 @@ def _protrusion_score(record: dict[str, Any]) -> int:
     return len(result["straps"]) + (1 if result["handle"] is not None else 0)
 
 
+def _bool_grid_signature(record: dict[str, Any], mask_size: int = MASK_SIZE) -> tuple[tuple[bool, ...], ...]:
+    """A deterministic, exact-equality-comparable fingerprint of a
+    silhouette's cropped/resampled mask -- reuses the same normalization
+    every other shape comparison in this pipeline already uses
+    (crop_and_resample_bool_grid), so two records get the SAME signature
+    exactly when fuse_opposing/IoU-based comparisons would already treat
+    them as identical shapes. Used only for exact-duplicate detection
+    (Phase 27) -- not a similarity/near-duplicate metric."""
+    return tuple(tuple(row) for row in crop_and_resample_bool_grid(record, mask_size))
+
+
 def _disambiguate_top_bottom(flat: list[dict[str, Any]]) -> tuple[dict[str, int], dict[str, Any]]:
+    """Phase 27: a customer may reasonably upload MORE than 2 flat-bucket
+    photos (top, bottom, an underside close-up, an angled-flat shot) --
+    before this phase, anything other than exactly 2 fell through to "no
+    flat-bucket photos supplied" and silently discarded ALL of them (a real
+    bug, not a documented limitation: 3+ genuinely-supplied flat photos
+    were treated identically to 0). Generalized here to rank every
+    flat-bucket candidate by the same directly-measured protrusion score
+    the exactly-2 case already used, and take the top 2 by score as top/
+    bottom -- for len(flat)==2 this reduces to EXACTLY the original
+    algorithm (verified: sorting 2 elements by (-score, index) picks the
+    higher-scoring one first, matching the original `scores[0] > scores[1]`
+    branch bit-for-bit, including the tie -> upload-order-fallback case).
+
+    Also measured and fixed during the Phase 27 investigation: if a
+    customer uploads the SAME top photo twice (or any exact-duplicate
+    pair), both copies score identically and, unguarded, the second copy
+    would rank as "bottom" -- displacing the genuinely different bottom
+    photo entirely (reproduced directly: 4 standing + top + bottom + a
+    duplicate top measured depth=0.5168 instead of the correct ~0.46,
+    because "bottom" was silently assigned the duplicate top instead of
+    the real bottom view). Guarded here by skipping any candidate whose
+    normalized mask is an EXACT match (see _bool_grid_signature) of the
+    chosen "top" when picking the second (bottom) candidate -- exact
+    equality only, not a fuzzy similarity threshold, matching this
+    pipeline's existing deterministic-equality standard (Phase 25) rather
+    than inventing a new tolerance."""
     diag: dict[str, Any] = {"method": None, "supportingCues": [], "ambiguous": False}
-    if len(flat) == 2:
+    if len(flat) >= 2:
         scores = [_protrusion_score(p["record"]) for p in flat]
         diag["supportingCues"] = [
-            f"photo {flat[0]['photoIndex']}: strap/handle protrusion score {scores[0]}",
-            f"photo {flat[1]['photoIndex']}: strap/handle protrusion score {scores[1]}",
+            f"photo {p['photoIndex']}: strap/handle protrusion score {s}" for p, s in zip(flat, scores)
         ]
-        if scores[0] != scores[1]:
-            top_i, bottom_i = (0, 1) if scores[0] > scores[1] else (1, 0)
-            diag["method"] = "strap/handle protrusion evidence (detect_protrusions, reused as-is)"
-            return {"top": flat[top_i]["photoIndex"], "bottom": flat[bottom_i]["photoIndex"]}, diag
-        diag["method"] = "upload order (fallback -- no differentiating protrusion evidence between the two candidates)"
-        diag["ambiguous"] = True
-        return {"top": flat[0]["photoIndex"], "bottom": flat[1]["photoIndex"]}, diag
+        ranked = sorted(range(len(flat)), key=lambda i: (-scores[i], i))
+        top_i = ranked[0]
+        top_signature = _bool_grid_signature(flat[top_i]["record"])
+
+        duplicate_of_top: list[int] = []
+        bottom_i: int | None = None
+        for i in ranked[1:]:
+            if _bool_grid_signature(flat[i]["record"]) == top_signature:
+                duplicate_of_top.append(i)
+            elif bottom_i is None:
+                bottom_i = i
+        if bottom_i is None:
+            # every other candidate is an exact duplicate of "top" -- no
+            # genuinely distinct second view exists; there is no better
+            # option than using one anyway (functionally identical to
+            # single-top-view evidence either way).
+            bottom_i = ranked[1]
+            duplicate_of_top = [i for i in duplicate_of_top if i != bottom_i]
+
+        excluded = [i for i in ranked[1:] if i != bottom_i]
+        if excluded:
+            diag["excludedPhotoIndexes"] = [flat[i]["photoIndex"] for i in excluded]
+        if duplicate_of_top:
+            diag["duplicatesOfTopExcluded"] = [flat[i]["photoIndex"] for i in duplicate_of_top]
+
+        if scores[top_i] == scores[bottom_i]:
+            diag["method"] = "upload order (fallback -- no differentiating protrusion evidence between the best two candidates)"
+            diag["ambiguous"] = True
+        else:
+            diag["method"] = (
+                "strap/handle protrusion evidence (detect_protrusions, reused as-is)"
+                if len(flat) == 2
+                else f"best-of-{len(flat)} strap/handle protrusion evidence (highest-scoring 2 of {len(flat)} chosen)"
+            )
+        return {"top": flat[top_i]["photoIndex"], "bottom": flat[bottom_i]["photoIndex"]}, diag
     if len(flat) == 1:
         diag["method"] = "only one flat-bucket photo supplied; assigned top by default, no bottom candidate"
         return {"top": flat[0]["photoIndex"]}, diag
@@ -208,6 +273,136 @@ def _choose_axis_labels(
         return fb_indices, lr_indices, diag
     diag["chosenHypothesis"] = diag["hypotheses"][1]
     return lr_indices, fb_indices, diag
+
+
+def _pairwise_ious(grids: list) -> dict[tuple[int, int], float]:
+    """All-pairs opposing-fusion IoU (Phase 25 order-invariant: max of both
+    argument orders), computed once. O(n^2) fuse_opposing calls -- this is
+    the one cost driver that actually scales with photo count; everything
+    built on top of this cache (both the exactly-4 partition search and
+    Phase 27's best-of-N selection below) is then pure lookup/arithmetic,
+    not additional fuse_opposing calls."""
+    cache: dict[tuple[int, int], float] = {}
+    n = len(grids)
+    for i in range(n):
+        for j in range(i + 1, n):
+            _, _, iou_ij = fuse_opposing(grids[i], grids[j])
+            _, _, iou_ji = fuse_opposing(grids[j], grids[i])
+            cache[(i, j)] = max(iou_ij, iou_ji)
+    return cache
+
+
+def _dedupe_by_signature(
+    photos: list[dict[str, Any]], mask_size: int = MASK_SIZE
+) -> tuple[list[int], dict[int, list[int]]]:
+    """Collapse exact-duplicate silhouettes (the same photo uploaded
+    twice, or any two candidates whose normalized masks are identical) to
+    a single representative -- first occurrence kept. Returns (kept
+    indices into `photos`, {representative index -> [duplicate photoIndex,
+    ...]})."""
+    seen: dict[tuple, int] = {}
+    kept: list[int] = []
+    duplicate_groups: dict[int, list[int]] = {}
+    for i, p in enumerate(photos):
+        sig = _bool_grid_signature(p["record"], mask_size)
+        if sig in seen:
+            duplicate_groups.setdefault(seen[sig], []).append(p["photoIndex"])
+        else:
+            seen[sig] = i
+            kept.append(i)
+    return kept, duplicate_groups
+
+
+def _select_best_four_standing(
+    standing: list[dict[str, Any]], mask_size: int = MASK_SIZE
+) -> tuple[list[int], dict[str, Any]]:
+    """Phase 27: a customer may reasonably select every useful photo from
+    their camera roll, supplying MORE than 4 standing-bucket candidates.
+    Before this phase, `_disambiguate_standing_pairs` required EXACTLY 4
+    and fell back to plain upload order (via zip + truncation) for any
+    other count -- for n>4 this meant upload order, not evidence, decided
+    WHICH 4 of the n candidates were used at all (the first 4 uploaded,
+    the rest silently unassigned), the opposite of this phase's own
+    "evidence over upload order" standard already applied everywhere else
+    in this module.
+
+    Generalizes the SAME evidence _disambiguate_standing_pairs already
+    uses for the exactly-4 case (fuse_opposing IoU) to select which 4 of n
+    candidates form the best two opposing pairs: every 4-combination of
+    the n candidates is scored the same way the exactly-4 case scores its
+    single (only) combination -- for n<=4 there is only one such
+    combination (all of them), so this is a STRICT superset of the
+    existing algorithm, not a replacement; nothing changes when exactly 4
+    (or fewer) are supplied.
+
+    Also measured and fixed during the Phase 27 investigation: an exact
+    duplicate photo scores a deceptive fuse_opposing IoU of 1.0 against
+    itself (the "identity" transform trivially matches a mask to itself),
+    which can OUTSCORE the genuinely-correct opposing pair and silently
+    displace a real, different view -- reproduced directly against the
+    real product fixture (a duplicated front photo, paired against
+    itself, beat the true front+back pairing and displaced "back"
+    entirely from the selected 4). Guarded by collapsing exact-duplicate
+    candidates to one representative BEFORE the combinatorial search runs
+    (same exact-equality standard as _disambiguate_top_bottom's own
+    duplicate guard, not a new tolerance) -- a duplicate is then correctly
+    treated as one piece of corroborating evidence, never as a second,
+    independent candidate that could be (mis)paired against itself.
+
+    Cost: the pairwise IoU cache is the only O(n^2) fuse_opposing cost;
+    enumerating which 4-of-n to use is C(n,4)*3 cheap dict lookups against
+    that cache, not additional fuse_opposing calls -- see this module's
+    own Phase 27 performance measurement for real numbers at n up to 10."""
+    n = len(standing)
+    indices = list(range(n))
+    if n <= 4:
+        return indices, {"method": "no selection needed (<=4 candidates supplied)"}
+
+    kept, duplicate_groups = _dedupe_by_signature(standing, mask_size)
+    dup_diag: dict[str, Any] = {}
+    if duplicate_groups:
+        dup_diag["duplicatesCollapsed"] = {
+            standing[rep]["photoIndex"]: dups for rep, dups in duplicate_groups.items()
+        }
+
+    if len(kept) <= 4:
+        total_dupes = sum(len(v) for v in duplicate_groups.values())
+        diag = {
+            "method": (
+                f"no selection needed (after collapsing {total_dupes} exact-duplicate photo(s), "
+                f"{len(kept)} distinct candidate(s) remain)"
+            ),
+            **dup_diag,
+        }
+        return kept, diag
+
+    grids = [crop_and_resample_bool_grid(standing[i]["record"], mask_size) for i in kept]
+    pair_iou = _pairwise_ious(grids)
+    local_indices = list(range(len(kept)))
+
+    best_total = -1.0
+    best_subset: tuple[int, ...] = tuple(local_indices[:4])
+    for subset in combinations(local_indices, 4):
+        a, b, c, d = subset
+        for p1, p2 in (((a, b), (c, d)), ((a, c), (b, d)), ((a, d), (b, c))):
+            total = pair_iou[p1] + pair_iou[p2]
+            if total > best_total:
+                best_total = total
+                best_subset = subset
+
+    chosen = [kept[i] for i in best_subset]
+    diag = {
+        "method": (
+            f"best-of-{len(kept)} opposing-pair IoU selection ({len(kept)} distinct candidates after "
+            f"collapsing exact duplicates; all {len(kept)}-choose-4 combinations scored via the same "
+            "fuse_opposing evidence the exactly-4 partition search uses)"
+        ),
+        "chosenPhotoIndexes": [standing[i]["photoIndex"] for i in chosen],
+        "excludedPhotoIndexes": [standing[i]["photoIndex"] for i in kept if i not in chosen],
+        "bestTotalIoU": round(best_total, 4),
+        **dup_diag,
+    }
+    return chosen, diag
 
 
 def _disambiguate_standing_pairs(
@@ -296,7 +491,17 @@ def assign_slots(photos_in_order: list[dict[str, Any]]) -> dict[str, Any]:
     top_photo_index = flat_assignment.get("top")
     top_record = next((p["record"] for p in flat if p["photoIndex"] == top_photo_index), None)
 
-    standing_assignment, standing_diag = _disambiguate_standing_pairs(standing, top_record)
+    # Phase 27: if MORE than 4 standing-bucket photos were supplied (a
+    # customer selecting every useful photo from their camera roll), first
+    # select which 4 form the best two opposing pairs -- evidence-based,
+    # not upload order (see _select_best_four_standing's own docstring).
+    # For <=4 candidates this is a no-op: `standing_selected` IS `standing`
+    # and `_disambiguate_standing_pairs` runs exactly as it always has.
+    selected_indices, selection_diag = _select_best_four_standing(standing)
+    standing_selected = [standing[i] for i in selected_indices]
+
+    standing_assignment, standing_diag = _disambiguate_standing_pairs(standing_selected, top_record)
+    standing_diag["candidateSelection"] = selection_diag
 
     slots: dict[str, int] = {**standing_assignment, **flat_assignment}
     used_indices = set(slots.values())

@@ -147,6 +147,29 @@ def _flat_record_with_protrusions() -> dict:
     return rec
 
 
+def _flat_record_one_strap() -> dict:
+    """A flat-bucket record with a SINGLE narrow strap-like blob (not a
+    pair) -- detect_protrusions scores this as 1 strap, no handle (score
+    1), a middle rank between _flat_record_with_protrusions (score 3) and
+    _flat_record_plain (score 0), for testing best-of-N selection among
+    3+ flat candidates."""
+    rows = [[False] * GRID for _ in range(GRID)]
+    for y in range(GRID):
+        if y < 3:
+            for x in range(6, 10):
+                rows[y][x] = True
+        elif y < 12:
+            widen = y - 3
+            for x in range(6, 16 + widen):
+                rows[y][x] = True
+        else:
+            for x in range(3, GRID - 3):
+                rows[y][x] = True
+    rec = _record(rows)
+    rec["bboxNormalized"] = {"x": 0.0, "y": 0.0, "width": 0.9, "height": 0.6}
+    return rec
+
+
 def _flat_record_plain() -> dict:
     """A flat-bucket solid rectangle with NO protrusion evidence -- the
     "bottom" side of a bag with no hardware visible from underneath."""
@@ -155,8 +178,8 @@ def _flat_record_plain() -> dict:
     return rec
 
 
-# Real front/back share a side-edge notch (mirrored via flip-h); real
-# left/right share a top/bottom-edge notch (mirrored via flip-v) -- so the
+# Real front/back share a top/bottom-edge notch (mirrored via flip-v);
+# real left/right share a side-edge notch (mirrored via flip-h) -- so the
 # true axis pairs are genuinely distinguishable by shape (a side notch can
 # never best-match a top/bottom notch under any of the 4 candidate
 # transforms), the way real front/back product photos are more mutually
@@ -164,8 +187,18 @@ def _flat_record_plain() -> dict:
 # bbox aspect ratios (narrower vs wider), mirroring how the real product's
 # own front/back bbox differs from its left/right bbox -- this is what
 # gives the axis-labeling voxel-probe cross-check (Phase 23) real signal.
-REAL_FRONT = _standing_record(None, bbox_width=0.65, bbox_height=0.8)
-REAL_BACK = _standing_record(None, bbox_width=0.65, bbox_height=0.8)
+#
+# Phase 27: front and back must NOT be byte-identical to each other (they
+# previously were, both blank rectangles with notch=None) -- exact
+# equality is now also the signal _select_best_four_standing's exact-
+# duplicate guard uses to detect a genuinely re-uploaded photo, and two
+# DIFFERENT true views that happen to be byte-identical would be
+# (correctly, for that guard's own purpose) indistinguishable from a
+# duplicate. Giving front/back their own small mirrored notch (like
+# left/right already had) fixes this while keeping them each other's best
+# match (the defining property these tests exercise).
+REAL_FRONT = _standing_record("top", bbox_width=0.65, bbox_height=0.8, notch_size=4)
+REAL_BACK = _standing_record("bottom", bbox_width=0.65, bbox_height=0.8, notch_size=4)
 REAL_LEFT = _standing_record("left", bbox_width=0.5, bbox_height=0.8, notch_size=10)
 REAL_RIGHT = _standing_record("right", bbox_width=0.5, bbox_height=0.8, notch_size=10)
 REAL_TOP = _flat_record_with_protrusions()
@@ -336,16 +369,135 @@ def test_axis_labeling_falls_back_without_top_evidence() -> None:
 
 
 # ---------------------------------------------------------------------------
-# (J) not-exactly-4 standing photos falls back gracefully
+# (J) fewer-than-4 standing photos falls back gracefully (insufficient);
+# (K) Phase 27: MORE than 4 selects the best 4 by evidence, not upload order
 # ---------------------------------------------------------------------------
 
-def test_five_standing_photos_falls_back_gracefully() -> None:
+def test_five_standing_photos_with_exact_duplicate_collapses_correctly() -> None:
+    """Phase 27: this fixture's 5th photo is an EXACT DUPLICATE of "front"
+    (the identical record) appended last -- before Phase 27, exactly-4
+    logic required exactly 4 candidates and fell back to plain upload
+    order (first 4 uploaded) for any other count, so this duplicate would
+    have silently DISPLACED the true "right" view (uploaded 4th, pushed
+    out by taking only the first 4 of 5).
+
+    Also directly measured during the Phase 27 investigation (against the
+    real product fixture, not just this synthetic case): naively scoring
+    a duplicate photo AGAINST ITSELF as a candidate "opposing pair" gives
+    a deceptive fuse_opposing IoU of 1.0 (an exact self-match), which can
+    beat the true, genuinely-different opposing pair's real-but-imperfect
+    IoU and wrongly win selection. Guarded by collapsing exact duplicates
+    to one representative BEFORE the combinatorial search -- for this
+    fixture that immediately leaves exactly 4 distinct candidates (front,
+    back, left, right), so no combinatorial search is even needed."""
     order = ["front", "back", "left", "right", "front"]
     result = assign_slots(_upload(order))
-    diag = result["orientationDiagnostics"]["standingPairing"]
-    assert diag["method"].startswith("upload order (fallback"), diag
-    assert set(result["slots"].keys()) >= {"front", "back", "left", "right"}
-    print(f"  [confirmed] 5 standing photos -> graceful upload-order fallback, no crash: {diag['method']}")
+    resolved = _resolved_identity(order, result)
+    diag = result["orientationDiagnostics"]["standingPairing"]["candidateSelection"]
+    assert diag["method"].startswith("no selection needed (after collapsing"), diag
+    assert diag["duplicatesCollapsed"] == {0: [4]}, diag  # photo 4 collapsed into photo 0 (both "front")
+    assert {resolved["front"], resolved["back"]} == {"front", "back"}, resolved
+    assert {resolved["left"], resolved["right"]} == {"left", "right"}, resolved
+    print(f"  [confirmed] 5 standing photos (1 exact duplicate) -> collapses to the 4 true distinct "
+          f"views, not a self-paired duplicate: {diag}")
+
+
+def test_five_standing_photos_with_distinct_extra_selects_best_four_by_evidence() -> None:
+    """A genuinely DIFFERENT (not a duplicate) 5th standing candidate --
+    a plain, notch-free rectangle that doesn't cleanly mirror-match any
+    of the 4 real axis members -- exercises the actual combinatorial
+    best-of-N search (not the exact-duplicate fast path above), and must
+    still correctly exclude the weaker/extraneous 5th candidate rather
+    than any true axis member."""
+    order = ["front", "back", "left", "right", "extra"]
+    photos = _upload(order[:4]) + [{"photoIndex": 4, "record": _standing_record(None, bbox_width=0.65, bbox_height=0.8)}]
+    result = assign_slots(photos)
+    diag = result["orientationDiagnostics"]["standingPairing"]["candidateSelection"]
+    assert diag["method"].startswith("best-of-5 opposing-pair IoU selection"), diag
+    assert diag["excludedPhotoIndexes"] == [4], diag  # the genuinely extra photo, not a true axis member
+    resolved = _resolved_identity(order, result)
+    assert {resolved["front"], resolved["back"]} == {"front", "back"}, resolved
+    assert {resolved["left"], resolved["right"]} == {"left", "right"}, resolved
+    print(f"  [confirmed] 5 standing photos (1 genuinely distinct extra) -> best-of-5 IoU selection "
+          f"correctly excludes the weaker extra, not a true axis member: {diag}")
+
+
+def test_fewer_than_four_standing_photos_still_insufficient() -> None:
+    order = ["front", "back", "left"]
+    result = assign_slots(_upload(order))
+    assert result["sufficientForReconstruction"] is False
+    diag = result["orientationDiagnostics"]["standingPairing"]["candidateSelection"]
+    assert diag["method"] == "no selection needed (<=4 candidates supplied)", diag
+    print("  [confirmed] fewer than 4 standing photos -> still correctly flagged insufficient, "
+          "no selection needed")
+
+
+def test_exactly_four_standing_photos_selection_is_noop() -> None:
+    """The Phase 27 selection step must be a strict no-op for the existing
+    exactly-4 case -- verified here at the diagnostic level (in addition
+    to test_canonical_six_photo_set's own end-to-end assertion, which
+    already proves the resolved identities are unaffected)."""
+    order = ["front", "back", "left", "right"]
+    result = assign_slots(_upload(order))
+    diag = result["orientationDiagnostics"]["standingPairing"]["candidateSelection"]
+    assert diag == {"method": "no selection needed (<=4 candidates supplied)"}, diag
+    print("  [confirmed] exactly-4 standing photos -> Phase 27 selection step is a documented no-op")
+
+
+# ---------------------------------------------------------------------------
+# (L) Phase 27: MORE than 2 flat-bucket photos selects the best 2 by
+# protrusion evidence, not "no flat-bucket photos supplied" (the real bug
+# this phase fixes -- see _disambiguate_top_bottom's own docstring).
+# ---------------------------------------------------------------------------
+
+def test_three_flat_photos_selects_best_two_by_evidence() -> None:
+    order = ["front", "back", "left", "right", "bottom", "top", "one_strap"]
+    records = {**TRUE_RECORDS, "one_strap": _flat_record_one_strap()}
+    photos = [{"photoIndex": i, "record": records[name]} for i, name in enumerate(order)]
+    result = assign_slots(photos)
+    resolved = {slot: order[idx] for slot, idx in result["slots"].items()}
+    diag = result["orientationDiagnostics"]["topBottom"]
+
+    assert result["flatCount"] == 3, result
+    assert resolved["top"] == "top", resolved  # score 3, correctly still wins
+    assert resolved["bottom"] == "one_strap", resolved  # score 1 beats plain "bottom" (score 0)
+    assert diag["method"].startswith("best-of-3 strap/handle protrusion evidence"), diag
+    assert diag["excludedPhotoIndexes"] == [order.index("bottom")], diag
+    print(f"  [confirmed] 3 flat photos (scores 3/0/1) -> best-2-by-evidence correctly picks top+one_strap, "
+          f"excludes the weakest (plain 'bottom', score 0): {diag}")
+
+
+def test_two_flat_photos_behavior_unchanged_by_generalization() -> None:
+    """Regression guard: the Phase 27 generalization must not alter the
+    exactly-2 case at all (already covered end-to-end by
+    test_top_bottom_disambiguation_via_protrusion_evidence and
+    test_top_bottom_tie_falls_back_to_upload_order; this asserts the new
+    diagnostic field's absence specifically, since len(flat)==2 must never
+    set `excludedPhotoIndexes`)."""
+    order = ["front", "back", "left", "right", "bottom", "top"]
+    result = assign_slots(_upload(order))
+    diag = result["orientationDiagnostics"]["topBottom"]
+    assert "excludedPhotoIndexes" not in diag, diag
+    print("  [confirmed] exactly-2 flat photos -> no 'excludedPhotoIndexes' field, generalization is a no-op")
+
+
+def test_duplicate_top_photo_does_not_displace_real_bottom() -> None:
+    """Phase 27's own directly-measured regression: a customer uploading
+    the SAME top photo twice (both score identically on protrusion
+    evidence) previously ranked the duplicate as "bottom", displacing the
+    genuinely different real bottom photo entirely -- reproduced against
+    the real product fixture during the Phase 27 investigation (measured
+    depth 0.5168 instead of the correct ~0.46). Fixed via exact-duplicate
+    exclusion in _disambiguate_top_bottom; this is the synthetic-fixture
+    regression guard for that fix."""
+    order = ["front", "back", "left", "right", "top", "top", "bottom"]
+    result = assign_slots(_upload(order))
+    resolved = _resolved_identity(order, result)
+    diag = result["orientationDiagnostics"]["topBottom"]
+    assert resolved["top"] == "top", resolved
+    assert resolved["bottom"] == "bottom", resolved  # NOT the duplicate top
+    assert diag["duplicatesOfTopExcluded"] == [order.index("top", order.index("top") + 1)], diag
+    print(f"  [confirmed] duplicate top photo does not displace the real bottom: {resolved}, diag={diag}")
 
 
 def main() -> int:
@@ -360,7 +512,13 @@ def main() -> int:
         test_top_bottom_tie_falls_back_to_upload_order,
         test_axis_labeling_consistent_across_scrambled_orders,
         test_axis_labeling_falls_back_without_top_evidence,
-        test_five_standing_photos_falls_back_gracefully,
+        test_five_standing_photos_with_exact_duplicate_collapses_correctly,
+        test_five_standing_photos_with_distinct_extra_selects_best_four_by_evidence,
+        test_fewer_than_four_standing_photos_still_insufficient,
+        test_exactly_four_standing_photos_selection_is_noop,
+        test_three_flat_photos_selects_best_two_by_evidence,
+        test_two_flat_photos_behavior_unchanged_by_generalization,
+        test_duplicate_top_photo_does_not_displace_real_bottom,
     ]
     try:
         for t in tests:
