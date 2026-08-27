@@ -28,6 +28,24 @@ const HOW_IT_WORKS = [
 
 type Status = "idle" | "working" | "done" | "error";
 
+/** Formats a [0,1] fraction as a percentage string, or "n/a" when the value
+ * is missing/not a finite number -- used throughout the fidelity panel below
+ * so a null/undefined field (older or partial generation responses) renders
+ * a safe placeholder instead of crashing on `null * 100`. */
+function formatPercent(value: number | null | undefined): string {
+  return typeof value === "number" && Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : "n/a";
+}
+
+/** Formats one of the `{ score, reason }`-shaped fidelity fields (e.g.
+ * handleShapeFidelity, strapShapeFidelity): a numeric score renders as a
+ * percentage, a null score falls back to its `reason` string, and a missing
+ * field entirely (undefined -- not present in this response at all) falls
+ * back to "n/a" rather than throwing. */
+function formatScoreField(field: { score?: number | null; reason?: string | null } | null | undefined): string {
+  if (!field) return "n/a";
+  return typeof field.score === "number" ? `${(field.score * 100).toFixed(1)}%` : field.reason ?? "n/a";
+}
+
 export default function GeneratePage() {
   const [files, setFiles] = useState<Partial<Record<ViewSlot, File>>>({});
   const [slotErrors, setSlotErrors] = useState<Partial<Record<ViewSlot, string | null>>>({});
@@ -471,108 +489,92 @@ export default function GeneratePage() {
                   it can be low even though the mesh validated cleanly (validity says the geometry
                   is well-formed; this says whether it looks like the photographed product). It
                   must never be styled or worded as a pass/fail gate the way the validity panel is. */}
-              {result?.reconstructionFidelity && (
-                <div className="mt-4 border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
-                  <p className="text-[12.5px] font-medium text-[var(--foreground)]">
-                    Reconstruction fidelity: {result.reconstructionFidelity.compositeScore}/100
-                  </p>
-                  <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--secondary)]">
-                    Separate from mesh validity above -- measures how closely the model matches the
-                    supplied photographs, not whether the geometry is well-formed.
-                  </p>
-                  <ul className="mt-2 space-y-0.5 text-[11.5px] leading-relaxed text-[var(--secondary)]">
-                    <li>Silhouette match: {(result.reconstructionFidelity.silhouetteFidelity.meanIoU * 100).toFixed(1)}%</li>
-                    <li>Proportions: {(result.reconstructionFidelity.proportionFidelity.score * 100).toFixed(1)}%</li>
-                    <li>
-                      Component recovery: {(result.reconstructionFidelity.componentRecovery.score * 100).toFixed(1)}% (
-                      {result.reconstructionFidelity.componentRecovery.bridged.length}/
-                      {result.reconstructionFidelity.componentRecovery.expected.length} found
-                      {result.reconstructionFidelity.componentRecovery.missingEntirely.length > 0 &&
-                        `, missing: ${result.reconstructionFidelity.componentRecovery.missingEntirely.join(", ")}`}
-                      )
-                    </li>
-                    <li>
-                      Surface-feature recovery: {(result.reconstructionFidelity.surfaceFeatureRecovery.score * 100).toFixed(1)}% (
-                      {result.reconstructionFidelity.surfaceFeatureRecovery.appliedAsGeometry.length}/
-                      {result.reconstructionFidelity.surfaceFeatureRecovery.expected.length} applied as geometry
-                      {result.reconstructionFidelity.surfaceFeatureRecovery.missingEntirely.length > 0 &&
-                        `, missing: ${result.reconstructionFidelity.surfaceFeatureRecovery.missingEntirely.join(", ")}`}
-                      )
-                    </li>
-                    <li>Multi-view consistency: {(result.reconstructionFidelity.multiViewConsistency.score * 100).toFixed(1)}%</li>
-                  </ul>
-                  <p className="mt-3 text-[11px] font-medium text-[var(--foreground)]">
-                    Component-level detail (not part of the composite score above):
-                  </p>
-                  <ul className="mt-1 space-y-0.5 text-[11.5px] leading-relaxed text-[var(--secondary)]">
-                    <li>
-                      Handle: {result.reconstructionFidelity.handleRecovery.reconstructed ? "reconstructed" : "not reconstructed"}
-                      {" "}({(result.reconstructionFidelity.handleRecovery.score * 100).toFixed(1)}%
-                      {result.reconstructionFidelity.handleRecovery.sourceViews &&
-                        result.reconstructionFidelity.handleRecovery.sourceViews.length > 0 &&
-                        `, from ${result.reconstructionFidelity.handleRecovery.sourceViews.join("+")}`}
-                      )
-                    </li>
-                    <li>Straps: {(result.reconstructionFidelity.strapRecovery.score * 100).toFixed(1)}%</li>
-                    <li>Front structure (zipper/flap seam): {(result.reconstructionFidelity.frontStructureRecovery.score * 100).toFixed(1)}%</li>
-                  </ul>
-                  <p className="mt-3 text-[11px] font-medium text-[var(--foreground)]">
-                    Phase 13: does the built shape match what was measured (not part of the composite score):
-                  </p>
-                  <ul className="mt-1 space-y-0.5 text-[11.5px] leading-relaxed text-[var(--secondary)]">
-                    <li>
-                      Handle shape fidelity:{" "}
-                      {result.reconstructionFidelity.handleShapeFidelity.score == null
-                        ? result.reconstructionFidelity.handleShapeFidelity.reason ?? "n/a"
-                        : `${(result.reconstructionFidelity.handleShapeFidelity.score * 100).toFixed(1)}%`}
-                    </li>
-                    <li>
-                      Handle negative-space fidelity:{" "}
-                      {result.reconstructionFidelity.handleNegativeSpaceFidelity.score == null
-                        ? result.reconstructionFidelity.handleNegativeSpaceFidelity.reason ?? "n/a"
-                        : `${(result.reconstructionFidelity.handleNegativeSpaceFidelity.score * 100).toFixed(1)}%`}
-                    </li>
-                    <li>
-                      Strap shape fidelity:{" "}
-                      {result.reconstructionFidelity.strapShapeFidelity.score == null
-                        ? result.reconstructionFidelity.strapShapeFidelity.reason ?? "n/a"
-                        : `${(result.reconstructionFidelity.strapShapeFidelity.score * 100).toFixed(1)}%`}
-                    </li>
-                    <li>
-                      Top structure fidelity:{" "}
-                      {result.reconstructionFidelity.topStructureFidelity.score == null
-                        ? result.reconstructionFidelity.topStructureFidelity.reason ?? "n/a"
-                        : `${(result.reconstructionFidelity.topStructureFidelity.score * 100).toFixed(1)}%`}
-                    </li>
-                    <li>
-                      Handle assembly fidelity (complete system):{" "}
-                      {result.reconstructionFidelity.handleAssemblyFidelity.score == null
-                        ? result.reconstructionFidelity.handleAssemblyFidelity.reason ?? "n/a"
-                        : `${(result.reconstructionFidelity.handleAssemblyFidelity.score * 100).toFixed(1)}%`}
-                    </li>
-                    <li>
-                      Evidence-weighted assembly fidelity (vs. realistically achievable):{" "}
-                      {result.reconstructionFidelity.evidenceWeightedAssemblyFidelity.score == null
-                        ? result.reconstructionFidelity.evidenceWeightedAssemblyFidelity.reason ?? "n/a"
-                        : `${(result.reconstructionFidelity.evidenceWeightedAssemblyFidelity.score * 100).toFixed(1)}%`}
-                    </li>
-                    <li>
-                      Top-resolution gain:{" "}
-                      {result.reconstructionFidelity.topResolutionGain.score == null
-                        ? result.reconstructionFidelity.topResolutionGain.reason ?? "n/a"
-                        : `${(result.reconstructionFidelity.topResolutionGain.score * 100).toFixed(1)}%`}
-                    </li>
-                    <li>
-                      Handle error breakdown (dominant:{" "}
-                      {result.reconstructionFidelity.handleContourBreakdown.dominantErrorSource ?? "n/a"}):{" "}
-                      {Object.entries(result.reconstructionFidelity.handleContourBreakdown.components)
-                        .filter(([, v]) => v != null)
-                        .map(([k, v]) => `${k}=${((v as number) * 100).toFixed(0)}%`)
-                        .join(", ") || "n/a"}
-                    </li>
-                  </ul>
-                </div>
-              )}
+              {result?.reconstructionFidelity && (() => {
+                // Defensive rendering: `result` may be an older/partial generation
+                // response that predates any of these fields (handleShapeFidelity
+                // and friends arrived in Phase 13, handleContourBreakdown in Phase
+                // 17), or a response that only partially populated them. Every
+                // access below is optional-chained/defaulted rather than assumed
+                // present, regardless of what the TS type declares -- the type
+                // describes the CURRENT contract, not what every past or partial
+                // response actually contains at runtime.
+                const rf = result.reconstructionFidelity;
+                return (
+                  <div className="mt-4 border border-[var(--border)] bg-[var(--background)] px-4 py-3.5">
+                    <p className="text-[12.5px] font-medium text-[var(--foreground)]">
+                      Reconstruction fidelity: {typeof rf?.compositeScore === "number" ? rf.compositeScore : "n/a"}/100
+                    </p>
+                    <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--secondary)]">
+                      Separate from mesh validity above -- measures how closely the model matches the
+                      supplied photographs, not whether the geometry is well-formed.
+                    </p>
+                    <ul className="mt-2 space-y-0.5 text-[11.5px] leading-relaxed text-[var(--secondary)]">
+                      <li>Silhouette match: {formatPercent(rf?.silhouetteFidelity?.meanIoU)}</li>
+                      <li>Proportions: {formatPercent(rf?.proportionFidelity?.score)}</li>
+                      <li>
+                        Component recovery: {formatPercent(rf?.componentRecovery?.score)} (
+                        {rf?.componentRecovery?.bridged?.length ?? 0}/
+                        {rf?.componentRecovery?.expected?.length ?? 0} found
+                        {(rf?.componentRecovery?.missingEntirely?.length ?? 0) > 0 &&
+                          `, missing: ${rf?.componentRecovery?.missingEntirely?.join(", ")}`}
+                        )
+                      </li>
+                      <li>
+                        Surface-feature recovery: {formatPercent(rf?.surfaceFeatureRecovery?.score)} (
+                        {rf?.surfaceFeatureRecovery?.appliedAsGeometry?.length ?? 0}/
+                        {rf?.surfaceFeatureRecovery?.expected?.length ?? 0} applied as geometry
+                        {(rf?.surfaceFeatureRecovery?.missingEntirely?.length ?? 0) > 0 &&
+                          `, missing: ${rf?.surfaceFeatureRecovery?.missingEntirely?.join(", ")}`}
+                        )
+                      </li>
+                      <li>Multi-view consistency: {formatPercent(rf?.multiViewConsistency?.score)}</li>
+                    </ul>
+                    <p className="mt-3 text-[11px] font-medium text-[var(--foreground)]">
+                      Component-level detail (not part of the composite score above):
+                    </p>
+                    <ul className="mt-1 space-y-0.5 text-[11.5px] leading-relaxed text-[var(--secondary)]">
+                      <li>
+                        Handle:{" "}
+                        {rf?.handleRecovery == null
+                          ? "n/a"
+                          : rf.handleRecovery.reconstructed
+                            ? "reconstructed"
+                            : "not reconstructed"}
+                        {" "}({formatPercent(rf?.handleRecovery?.score)}
+                        {rf?.handleRecovery?.sourceViews &&
+                          rf.handleRecovery.sourceViews.length > 0 &&
+                          `, from ${rf.handleRecovery.sourceViews.join("+")}`}
+                        )
+                      </li>
+                      <li>Straps: {formatPercent(rf?.strapRecovery?.score)}</li>
+                      <li>Front structure (zipper/flap seam): {formatPercent(rf?.frontStructureRecovery?.score)}</li>
+                    </ul>
+                    <p className="mt-3 text-[11px] font-medium text-[var(--foreground)]">
+                      Phase 13: does the built shape match what was measured (not part of the composite score):
+                    </p>
+                    <ul className="mt-1 space-y-0.5 text-[11.5px] leading-relaxed text-[var(--secondary)]">
+                      <li>Handle shape fidelity: {formatScoreField(rf?.handleShapeFidelity)}</li>
+                      <li>Handle negative-space fidelity: {formatScoreField(rf?.handleNegativeSpaceFidelity)}</li>
+                      <li>Strap shape fidelity: {formatScoreField(rf?.strapShapeFidelity)}</li>
+                      <li>Top structure fidelity: {formatScoreField(rf?.topStructureFidelity)}</li>
+                      <li>Handle assembly fidelity (complete system): {formatScoreField(rf?.handleAssemblyFidelity)}</li>
+                      <li>
+                        Evidence-weighted assembly fidelity (vs. realistically achievable):{" "}
+                        {formatScoreField(rf?.evidenceWeightedAssemblyFidelity)}
+                      </li>
+                      <li>Top-resolution gain: {formatScoreField(rf?.topResolutionGain)}</li>
+                      <li>
+                        Handle error breakdown (dominant:{" "}
+                        {rf?.handleContourBreakdown?.dominantErrorSource ?? "n/a"}):{" "}
+                        {Object.entries(rf?.handleContourBreakdown?.components ?? {})
+                          .filter(([, v]) => v != null)
+                          .map(([k, v]) => `${k}=${((v as number) * 100).toFixed(0)}%`)
+                          .join(", ") || "n/a"}
+                      </li>
+                    </ul>
+                  </div>
+                );
+              })()}
 
               {result?.stage === "smoothing-failed" && (
                 <div className="mt-4 border border-red-200 bg-red-50 px-4 py-3.5">
