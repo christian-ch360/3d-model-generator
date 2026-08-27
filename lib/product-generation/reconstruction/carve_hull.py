@@ -112,6 +112,7 @@ from reconstruct_components import (  # noqa: E402
 from extract_surface_features import GEOMETRY_CONFIDENCE_THRESHOLD  # noqa: E402
 from detect_structural_protrusions import detect_protrusions  # noqa: E402
 from correspond_features import correspond_handle, correspond_straps  # noqa: E402
+from validate_mesh import validate as _validate_mesh  # noqa: E402
 
 Voxel = tuple[int, int, int]
 
@@ -381,13 +382,73 @@ def carve(
     # Phase 9's behavior.
     surface_reports: list[dict[str, Any]] = []
     surface_components: list[dict[str, Any]] = []
+    flipped_axes_used: frozenset[str] = frozenset()
     if surface_features_by_slot and silhouette_records_by_slot:
         silhouette_bbox_by_slot = {slot: rec["bboxNormalized"] for slot, rec in silhouette_records_by_slot.items()}
-        correlated = correlate_surface_features(
-            surface_features_by_slot, silhouette_bbox_by_slot, GEOMETRY_CONFIDENCE_THRESHOLD
-        )
         voxel_size = sum((high[k] - low[k]) ** 2 for k in range(3)) ** 0.5 / (resolution * 3**0.5)
-        vertices, surface_reports = apply_surface_displacement(vertices, indices, correlated, low, high, voxel_size)
+
+        # Phase 24: a single-view surface feature's z-sign (which physical
+        # half of the mesh it displaces onto) is fundamentally
+        # underdetermined by mask data alone (reconstruct_components.
+        # _PRIMARY_SLOT_SIDE's own docstring) -- Phase 23's automatic view
+        # classification can legitimately assign either true front or true
+        # back content to the canonical "front" slot, and the fixed sign
+        # table then pairs the wrong content with the wrong sign, which was
+        # confirmed (Phase 24 Task 3) to reliably self-intersect. Rather
+        # than trusting the table blindly, each axis family's sign
+        # convention is tested INDEPENDENTLY (a single global flip was
+        # tried first and found insufficient -- swapping only left/right
+        # needs the "side" axis's sign flipped without touching "front",
+        # which one global boolean can't express, per Task 8's own
+        # requirement that front/back and left/right each get this
+        # property verified separately) via a greedy search: start from
+        # the default convention, and for each axis that actually has a
+        # correlated feature, keep whichever of {default, flipped-for-
+        # that-axis} produces fewer real (ground-truth, validate_mesh's
+        # own triangle-triangle) self-intersections. This is a real,
+        # measured resolution of a genuine ambiguity, not error
+        # suppression: it never changes the OCCUPANCY/voxel-level geometry
+        # above, only which of several equally-plausible surface-
+        # displacement conventions is used. The common case (features all
+        # already correctly signed) costs exactly one baseline check and
+        # keeps the default unchanged, for exact backward compatibility.
+        correlated_default = correlate_surface_features(
+            surface_features_by_slot, silhouette_bbox_by_slot, GEOMETRY_CONFIDENCE_THRESHOLD, flip_axes=frozenset()
+        )
+        axes_with_features = {f["axis"] for f in correlated_default}
+
+        if axes_with_features:
+            current_flips: frozenset[str] = frozenset()
+            current_vertices, current_reports = apply_surface_displacement(
+                vertices, indices, correlated_default, low, high, voxel_size
+            )
+            current_pairs = _validate_mesh({"vertices": current_vertices, "indices": indices}, resolution=resolution)[
+                "intersectingPairCount"
+            ]
+            for axis in sorted(axes_with_features):
+                candidate_flips = current_flips ^ {axis}
+                candidate_correlated = correlate_surface_features(
+                    surface_features_by_slot, silhouette_bbox_by_slot, GEOMETRY_CONFIDENCE_THRESHOLD, flip_axes=candidate_flips
+                )
+                candidate_vertices, candidate_reports = apply_surface_displacement(
+                    vertices, indices, candidate_correlated, low, high, voxel_size
+                )
+                candidate_pairs = _validate_mesh(
+                    {"vertices": candidate_vertices, "indices": indices}, resolution=resolution
+                )["intersectingPairCount"]
+                if candidate_pairs < current_pairs:
+                    current_flips, current_pairs = candidate_flips, candidate_pairs
+                    current_vertices, current_reports = candidate_vertices, candidate_reports
+
+            vertices, surface_reports = current_vertices, current_reports
+            flipped_axes_used = current_flips
+            correlated = correlate_surface_features(
+                surface_features_by_slot, silhouette_bbox_by_slot, GEOMETRY_CONFIDENCE_THRESHOLD, flip_axes=current_flips
+            )
+        else:
+            vertices, surface_reports = apply_surface_displacement(vertices, indices, correlated_default, low, high, voxel_size)
+            correlated = correlated_default
+
         surface_components = summarize_surface_features(correlated, low, high)
 
     views = descriptor["views"]
@@ -456,6 +517,11 @@ def carve(
         "diagonalAmbiguitiesResolved": diagonal_ambiguities_resolved,
         "components": labeled_components + surface_components,
         "surfaceFeaturesApplied": surface_reports,
+        # Phase 24: which axis families' surface-feature z-sign convention
+        # was flipped from the default (empty the overwhelming majority of
+        # the time -- see the docstring at this function's surface-feature
+        # block). Diagnostic only; never affects voxel occupancy.
+        "surfaceFeatureSignFlips": sorted(flipped_axes_used),
     }
 
 

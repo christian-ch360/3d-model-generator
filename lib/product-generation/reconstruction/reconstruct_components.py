@@ -345,7 +345,45 @@ _SLOT_AXIS = {"front": "front", "back": "front", "left": "side", "right": "side"
 # not independently confirmed against a photo the way front/back was,
 # since this iteration has no accepted single-view feature on those axes
 # to test against -- flagged as an assumption to verify, not a measurement.
+#
+# PHASE 24 CORRECTION: this table was built (and is only valid) under the
+# assumption that canonical slot NAME always corresponds to the SAME
+# physical content -- true before Phase 22B/23, when the user manually
+# labeled each photo. Phase 23's automatic view classification can
+# legitimately assign either true front or true back content to the
+# canonical "front" slot (a photo's own silhouette gives no way to tell
+# front from back apart, and Phase 23 deliberately leaves that within-pair
+# identity as an arbitrary, disclosed choice -- see classify_views.py).
+# When that happens, this fixed, slot-NAME-keyed table pairs the WRONG
+# physical content with a z-sign chosen for the OTHER content, which
+# reliably produces self-intersecting surface-feature displacement
+# (confirmed directly: Phase 24 Task 3 isolated this exact mechanism,
+# reproducing a clean self-intersection from an otherwise-correct mesh by
+# swapping only which photo occupies the "front" slot). Since z-sign is
+# fundamentally UNDERDETERMINED by the front/back (or left/right, or
+# top/bottom) mask data alone -- confirmed by this table's own preceding
+# comment, which had to resort to manually inspecting one photo to resolve
+# it -- carve_hull.py now tests both sign conventions PER AXIS FAMILY
+# (correlate_surface_features(..., flip_axes={"front"}) flips only the
+# front/back pair's sign, independent of "side"/"top") and keeps whichever
+# combination produces fewer mesh self-intersections, rather than
+# trusting this table blindly. This constant remains the
+# DEFAULT hypothesis (preserved for exact backward compatibility whenever
+# it's already correct, which is most of the time), not a ground truth.
 _PRIMARY_SLOT_SIDE = {"front": 1, "back": -1, "left": -1, "right": 1, "top": -1, "bottom": 1}
+
+
+def _slot_side(slot: str, flipped_axes: frozenset[str]) -> int:
+    """`flipped_axes`: which of _SLOT_AXIS's 3 axis families ("front",
+    "side", "top") should use the OTHER of the two equally-plausible sign
+    conventions -- resolved PER AXIS (Phase 24 Task 8: front/back and
+    left/right each need their own independent test; a single global
+    flip was found, empirically, not to be sufficient -- swapping only
+    left/right while front/back stays correctly assigned needs the side
+    axis's sign flipped WITHOUT touching the front axis's, which a single
+    global boolean cannot express)."""
+    sign = _PRIMARY_SLOT_SIDE[slot]
+    return -sign if _SLOT_AXIS[slot] in flipped_axes else sign
 
 MIN_MULTI_VIEW_BONUS = 0.15  # confidence bump when two views agree on a seam's position
 SEAM_AGREEMENT_TOLERANCE = 0.08  # normalized object-frame height difference still counted as "the same seam"
@@ -378,6 +416,7 @@ def correlate_surface_features(
     features_by_slot: dict[str, dict[str, Any]],
     silhouette_bbox_by_slot: dict[str, dict[str, float]],
     geometry_threshold: float,
+    flip_axes: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     """Combines extract_surface_features.py's per-view output into a list
     of world-frame-ready features: horizontal curves from a primary+
@@ -385,7 +424,15 @@ def correlate_surface_features(
     height are merged into one higher-confidence feature; everything else
     passes through at its own single-view confidence. Nothing here
     fabricates a feature that isn't in at least one view's own detector
-    output."""
+    output.
+
+    `flip_axes` (Phase 24): which axis families ("front", "side", "top")
+    should use the OTHER of the two equally-plausible z-sign hypotheses
+    for their single-view features (see _PRIMARY_SLOT_SIDE's own
+    docstring for why this is genuinely underdetermined by mask data
+    alone, not a bug being patched over) -- carve_hull.py tests this per
+    axis and keeps whichever combination produces fewer mesh self-
+    intersections."""
     horizontal_by_axis: dict[str, list[tuple[str, dict[str, Any]]]] = {}
     out: list[dict[str, Any]] = []
 
@@ -406,7 +453,7 @@ def correlate_surface_features(
                         "sourceSlot": slot,
                         "sourceViews": [slot],
                         "croppedPoints": cropped_points,
-                        "zSign": _PRIMARY_SLOT_SIDE[slot],
+                        "zSign": _slot_side(slot, flip_axes),
                     }
                 )
 
@@ -422,7 +469,7 @@ def correlate_surface_features(
                     continue
                 slot_b, feat_b = entries[j]
                 if _PRIMARY_SLOT_SIDE[slot_a] == _PRIMARY_SLOT_SIDE[slot_b]:
-                    continue  # same physical side -- can't corroborate each other
+                    continue  # same physical side -- can't corroborate each other (flip-invariant: a global sign flip preserves this comparison)
                 mean_v_b = sum(p[1] for p in feat_b["croppedPoints"]) / len(feat_b["croppedPoints"])
                 if abs(mean_v_a - mean_v_b) <= SEAM_AGREEMENT_TOLERANCE:
                     confidence = min(1.0, max(feat_a["confidence"], feat_b["confidence"]) + MIN_MULTI_VIEW_BONUS)
@@ -434,7 +481,7 @@ def correlate_surface_features(
                             "sourceViews": [slot_a, slot_b],
                             "confidence": round(confidence, 4),
                             "geometryEligible": confidence >= geometry_threshold,
-                            "zSign": _PRIMARY_SLOT_SIDE[slot_a],
+                            "zSign": _slot_side(slot_a, flip_axes),
                         }
                     )
                     used.add(i)
@@ -448,7 +495,7 @@ def correlate_surface_features(
                         "axis": axis,
                         "sourceSlot": slot_a,
                         "sourceViews": [slot_a],
-                        "zSign": _PRIMARY_SLOT_SIDE[slot_a],
+                        "zSign": _slot_side(slot_a, flip_axes),
                     }
                 )
 
