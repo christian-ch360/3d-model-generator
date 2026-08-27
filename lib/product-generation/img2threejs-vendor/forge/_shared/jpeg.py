@@ -20,7 +20,13 @@ from __future__ import annotations
 import struct
 from math import cos, pi
 
-__all__ = ["decode_jpeg", "is_jpeg", "UnsupportedJpeg"]
+__all__ = [
+    "decode_jpeg",
+    "is_jpeg",
+    "UnsupportedJpeg",
+    "read_exif_orientation",
+    "apply_exif_orientation",
+]
 
 
 class UnsupportedJpeg(ValueError):
@@ -446,3 +452,138 @@ def decode_jpeg(data: bytes) -> tuple[int, int, list[tuple[int, int, int, int]]]
                 255,
             ))
     return width, height, out
+
+
+# ---------------------------------------------------------------------------
+# Phase 26A: EXIF orientation. decode_jpeg() above returns the physical,
+# sensor-native pixel grid straight from the JPEG's SOF marker -- it never
+# looked at the EXIF Orientation tag (0x0112), which is exactly how most
+# phone cameras record a portrait photo: the raw pixel data is stored
+# landscape, with an Orientation tag telling any correct viewer (a browser
+# <img>, the Photos app, PIL's own ImageOps.exif_transpose) to rotate it for
+# display. Silhouette classification (classify_views.py's
+# STANDING_ASPECT_MIN check) reads the SILHOUETTE's own bbox aspect ratio,
+# which is correct in principle -- but that bbox is measured against
+# whatever pixel grid was decoded, and an un-rotated landscape decode of a
+# genuinely-portrait "standing" product photo flips its measured
+# height:width ratio below the standing threshold, misclassifying it as
+# "flat". This is a real, common-case bug for actual phone-camera uploads
+# (see extract_pbr_evidence.load_image's docstring for how these two
+# functions are wired in) -- not a hypothetical.
+#
+# Both functions below are verified, before being wired in here, pixel-for-
+# pixel against PIL's own independently-implemented ImageOps.exif_transpose
+# for all 8 EXIF orientation values (see the Phase 26A investigation
+# report); this project has no PIL/numpy dependency at runtime, so the
+# verified logic is reimplemented here in pure stdlib to match the rest of
+# this module's own constraint.
+
+
+def read_exif_orientation(data: bytes) -> int:
+    """Parse the EXIF Orientation tag (0x0112) out of a JPEG's APP1 segment,
+    if present. Returns 1 ("normal", i.e. no correction needed) for
+    anything not cleanly parseable -- corrupt/truncated segments, no EXIF
+    at all, or a non-JPEG input -- deliberately failing safe rather than
+    guessing, since misapplying a rotation would be worse than skipping a
+    real one."""
+    try:
+        if len(data) < 4 or data[0:2] != b"\xff\xd8":
+            return 1
+        pos = 2
+        n = len(data)
+        while pos + 4 <= n:
+            if data[pos] != 0xFF:
+                break
+            marker = data[pos + 1]
+            if marker == 0xD9:  # EOI
+                break
+            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                # markers with no length field (SOI, TEM, RSTn)
+                pos += 2
+                continue
+            if pos + 4 > n:
+                break
+            seg_len = struct.unpack(">H", data[pos + 2 : pos + 4])[0]
+            if seg_len < 2:
+                break
+            seg_end = pos + 2 + seg_len
+            if marker == 0xE1 and seg_end <= n:  # APP1
+                seg = data[pos + 4 : seg_end]
+                if seg[:6] == b"Exif\x00\x00":
+                    orientation = _parse_tiff_orientation(seg[6:])
+                    if orientation is not None:
+                        return orientation
+            if marker == 0xDA:  # SOS -- entropy-coded data follows, stop
+                break
+            pos = seg_end
+    except Exception:
+        return 1
+    return 1
+
+
+def _parse_tiff_orientation(tiff: bytes) -> "int | None":
+    if len(tiff) < 8:
+        return None
+    if tiff[0:2] == b"II":
+        endian = "<"
+    elif tiff[0:2] == b"MM":
+        endian = ">"
+    else:
+        return None
+    (magic,) = struct.unpack(endian + "H", tiff[2:4])
+    if magic != 42:
+        return None
+    (ifd0_offset,) = struct.unpack(endian + "I", tiff[4:8])
+    if ifd0_offset + 2 > len(tiff):
+        return None
+    (entry_count,) = struct.unpack(endian + "H", tiff[ifd0_offset : ifd0_offset + 2])
+    entries_start = ifd0_offset + 2
+    for i in range(entry_count):
+        entry_off = entries_start + i * 12
+        if entry_off + 12 > len(tiff):
+            break
+        tag, typ = struct.unpack(endian + "HH", tiff[entry_off : entry_off + 4])
+        if tag == 0x0112 and typ == 3:  # Orientation, SHORT
+            (value,) = struct.unpack(endian + "H", tiff[entry_off + 8 : entry_off + 10])
+            if 1 <= value <= 8:
+                return value
+    return None
+
+
+def apply_exif_orientation(
+    width: int, height: int, pixels: list[tuple[int, int, int, int]], orientation: int
+) -> tuple[int, int, list[tuple[int, int, int, int]]]:
+    """Transform a decoded, row-major pixel buffer from its as-stored
+    orientation into "normal" (orientation 1) display orientation, per the
+    standard EXIF Orientation semantics. `orientation` is 1 (no-op) unless
+    read_exif_orientation found a real tag."""
+    if orientation == 1:
+        return width, height, pixels
+
+    def get(x: int, y: int) -> tuple[int, int, int, int]:
+        return pixels[y * width + x]
+
+    if orientation == 2:  # mirror horizontal
+        nw, nh = width, height
+        out = [get(nw - 1 - x, y) for y in range(nh) for x in range(nw)]
+    elif orientation == 3:  # rotate 180
+        nw, nh = width, height
+        out = [get(nw - 1 - x, nh - 1 - y) for y in range(nh) for x in range(nw)]
+    elif orientation == 4:  # mirror vertical
+        nw, nh = width, height
+        out = [get(x, nh - 1 - y) for y in range(nh) for x in range(nw)]
+    elif orientation == 5:  # transpose
+        nw, nh = height, width
+        out = [get(y, x) for y in range(nh) for x in range(nw)]
+    elif orientation == 6:  # rotate 90 CW -- the common portrait-phone-photo case
+        nw, nh = height, width
+        out = [get(y, nw - 1 - x) for y in range(nh) for x in range(nw)]
+    elif orientation == 7:  # transverse
+        nw, nh = height, width
+        out = [get(nh - 1 - y, nw - 1 - x) for y in range(nh) for x in range(nw)]
+    elif orientation == 8:  # rotate 270 CW (90 CCW)
+        nw, nh = height, width
+        out = [get(nh - 1 - y, x) for y in range(nh) for x in range(nw)]
+    else:
+        return width, height, pixels
+    return nw, nh, out

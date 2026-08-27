@@ -25,7 +25,13 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "_shared"))
-from jpeg import UnsupportedJpeg, decode_jpeg, is_jpeg  # noqa: E402
+from jpeg import (  # noqa: E402
+    UnsupportedJpeg,
+    apply_exif_orientation,
+    decode_jpeg,
+    is_jpeg,
+    read_exif_orientation,
+)
 
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -196,10 +202,30 @@ def load_image(path: Path) -> tuple[int, int, list[tuple[int, int, int, int]], l
     except Exception as direct_error:
         jpeg_bytes = path.read_bytes()
         if is_jpeg(jpeg_bytes):
+            # Phase 26A: apply the file's own EXIF Orientation tag (most
+            # commonly seen on real phone-camera photos, which store a
+            # portrait shot's pixel data landscape plus a tag telling any
+            # correct viewer to rotate it for display) -- see jpeg.py's
+            # apply_exif_orientation docstring. Computed once here and
+            # applied uniformly below regardless of which decode path
+            # (direct baseline decode vs. the sips fallback) is taken,
+            # since neither decode path itself is EXIF-aware and sips's own
+            # PNG conversion does not bake the correction in either
+            # (verified directly against a real sips invocation during the
+            # Phase 26A investigation).
+            orientation = read_exif_orientation(jpeg_bytes)
             try:
-                return (*decode_jpeg(jpeg_bytes), warnings)
+                width, height, pixels = decode_jpeg(jpeg_bytes)
+                width, height, pixels = apply_exif_orientation(width, height, pixels, orientation)
+                if orientation != 1:
+                    warnings.append(
+                        f"{path.name} was rotated per its EXIF Orientation tag ({orientation}) before pixel extraction"
+                    )
+                return width, height, pixels, warnings
             except UnsupportedJpeg as unsupported:
                 warnings.append(f"{path.name} needs an external converter: {unsupported}")
+        else:
+            orientation = 1
         sips = shutil.which("sips")
         if not sips:
             raise ValueError(
@@ -213,6 +239,11 @@ def load_image(path: Path) -> tuple[int, int, list[tuple[int, int, int, int]], l
                 raise ValueError(result.stderr.strip() or result.stdout.strip() or "sips conversion failed")
             warnings.append("source image was converted to PNG with macOS sips before pixel extraction")
             width, height, pixels = read_png(converted)
+            width, height, pixels = apply_exif_orientation(width, height, pixels, orientation)
+            if orientation != 1:
+                warnings.append(
+                    f"{path.name} was rotated per its EXIF Orientation tag ({orientation}) before pixel extraction"
+                )
             return width, height, pixels, warnings
 
 
