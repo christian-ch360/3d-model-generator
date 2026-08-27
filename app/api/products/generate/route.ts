@@ -1,7 +1,8 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, writeFile, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
 import type {
@@ -14,6 +15,7 @@ import type {
   MeshValidation,
   MultiViewGenerationResult,
   ReconstructionFidelity,
+  ViewClassificationResult,
   ViewSilhouette,
   ViewSlot,
   ViewValidation,
@@ -100,6 +102,110 @@ function extractPHashDigits(rawStdout: string): string | null {
   return match ? match[1] : null;
 }
 
+const EMPTY_CLASSIFICATION: ViewClassificationResult = {
+  slots: {},
+  unassignedPhotoIndexes: [],
+  standingCount: 0,
+  flatCount: 0,
+  sufficientForReconstruction: false,
+  warnings: [],
+};
+
+/** Phase 22B: the zero-configuration upload path. The user supplies photos
+ * with no per-view labeling at all; this classifies each one into the
+ * canonical front/back/left/right/top/bottom slots the REST of the
+ * pipeline still requires internally, unchanged from before this phase
+ * (align_views.py, build_hull_descriptor.py, carve_hull.py are all still
+ * slot-keyed -- only who assigns the slot label changed, not the geometry
+ * pipeline). See classify_views.py's own docstring for the exact
+ * heuristic and its disclosed limitation (front-vs-back and left-vs-right
+ * are assigned by upload order, not by any content signal).
+ *
+ * This runs extract_silhouette.py once per photo in a throwaway scratch
+ * directory purely to obtain each photo's bboxNormalized for
+ * classification -- admission/duplicate-detection and the FINAL silhouette
+ * record are still produced by the existing, unmodified per-slot loop
+ * below, once each photo's canonical slot is known. This trades a small
+ * amount of duplicate work for leaving that existing loop completely
+ * untouched. */
+async function classifyUploadedPhotos(
+  photos: File[]
+): Promise<{ slots: Partial<Record<ViewSlot, number>>; diagnostics: ViewClassificationResult }> {
+  const scratchDir = path.join(os.tmpdir(), `product-customizer-classify-${randomUUID()}`);
+  await mkdir(scratchDir, { recursive: true });
+  try {
+    const silhouettePaths: string[] = [];
+    const originalIndexBySilhouettePosition: number[] = [];
+
+    for (let i = 0; i < photos.length; i++) {
+      const file = photos[i];
+      const bytes = Buffer.from(await file.arrayBuffer());
+      const imgPath = path.join(scratchDir, `photo${i}${extFor(file)}`);
+      await writeFile(imgPath, bytes);
+      const silPath = path.join(scratchDir, `photo${i}.json`);
+      const run = runPython(RECON_ROOT, "extract_silhouette.py", [imgPath, "--slot", `photo${i}`, "--out", silPath]);
+      if (run.status === 0 && existsSync(silPath)) {
+        silhouettePaths.push(silPath);
+        originalIndexBySilhouettePosition.push(i);
+      }
+      // A photo that fails silhouette extraction here contributes nothing
+      // to classification -- it simply isn't a candidate for any slot. It
+      // is not silently lost from the user's perspective: it never reaches
+      // a slot, so it can never be reported as an admitted/rejected view
+      // either, which is the correct behavior for something extract_
+      // silhouette.py itself could not process.
+    }
+
+    if (silhouettePaths.length === 0) {
+      return { slots: {}, diagnostics: EMPTY_CLASSIFICATION };
+    }
+
+    const classifyRun = runPython(RECON_ROOT, "classify_views.py", ["--silhouettes", ...silhouettePaths, "--json"]);
+    if (classifyRun.status !== 0) {
+      return { slots: {}, diagnostics: EMPTY_CLASSIFICATION };
+    }
+
+    let parsed: {
+      slots: Record<string, number>;
+      unassignedPhotoIndexes: number[];
+      standingCount: number;
+      flatCount: number;
+      sufficientForReconstruction: boolean;
+      warnings: string[];
+    };
+    try {
+      parsed = JSON.parse(classifyRun.stdout);
+    } catch {
+      return { slots: {}, diagnostics: EMPTY_CLASSIFICATION };
+    }
+
+    // `parsed.slots` maps slot -> POSITION within silhouettePaths (0-based,
+    // in the order they were passed to classify_views.py), not the
+    // original photos[] index -- remap through the parallel array built
+    // above, since photos that failed extraction were skipped and would
+    // otherwise shift every later index out of alignment.
+    const slots: Partial<Record<ViewSlot, number>> = {};
+    for (const [slot, position] of Object.entries(parsed.slots)) {
+      slots[slot as ViewSlot] = originalIndexBySilhouettePosition[position];
+    }
+    const unassignedPhotoIndexes = parsed.unassignedPhotoIndexes.map((pos) => originalIndexBySilhouettePosition[pos]);
+
+    return {
+      slots,
+      diagnostics: {
+        slots: Object.fromEntries(Object.entries(slots).map(([k, v]) => [k, v as number])),
+        unassignedPhotoIndexes,
+        standingCount: parsed.standingCount,
+        flatCount: parsed.flatCount,
+        sufficientForReconstruction: parsed.sufficientForReconstruction,
+        warnings: parsed.warnings,
+      },
+    };
+  } finally {
+    await rm(scratchDir, { recursive: true, force: true });
+  }
+}
+
 export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGenerationResult>> {
   const formData = await req.formData();
 
@@ -144,10 +250,35 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       : "auto";
 
   const provided: Partial<Record<ViewSlot, { file: File; bytes: Buffer }>> = {};
-  for (const slot of ALL_VIEW_SLOTS) {
-    const entry = formData.get(slot);
-    if (entry instanceof File && entry.size > 0) {
-      provided[slot] = { file: entry, bytes: Buffer.from(await entry.arrayBuffer()) };
+
+  // Phase 22B: two upload contracts share this one endpoint. The ordinary
+  // customer workflow (app/generate/page.tsx) sends unlabeled photos under
+  // a single "photos" field and lets the backend decide which is which
+  // (classifyUploadedPhotos, below). The debug/research workflow
+  // (app/debug/reconstruction/page.tsx) still sends explicit named-slot
+  // fields, exactly as every phase before this one did -- detected first,
+  // so an explicit label always wins over auto-classification.
+  const namedSlotProvided = ALL_VIEW_SLOTS.some((slot) => formData.get(slot) instanceof File);
+  const genericPhotos = formData.getAll("photos").filter((f): f is File => f instanceof File && f.size > 0);
+
+  let viewClassification: ViewClassificationResult | undefined;
+
+  if (!namedSlotProvided && genericPhotos.length > 0) {
+    const classification = await classifyUploadedPhotos(genericPhotos);
+    viewClassification = classification.diagnostics;
+    for (const slot of ALL_VIEW_SLOTS) {
+      const idx = classification.slots[slot];
+      if (idx !== undefined) {
+        const file = genericPhotos[idx];
+        provided[slot] = { file, bytes: Buffer.from(await file.arrayBuffer()) };
+      }
+    }
+  } else {
+    for (const slot of ALL_VIEW_SLOTS) {
+      const entry = formData.get(slot);
+      if (entry instanceof File && entry.size > 0) {
+        provided[slot] = { file: entry, bytes: Buffer.from(await entry.arrayBuffer()) };
+      }
     }
   }
 
@@ -155,10 +286,17 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
   const missingRequired = REQUIRED_VIEW_SLOTS.filter((slot) => !provided[slot]);
 
   if (missingRequired.length > 0) {
+    // Plain-language message on the zero-configuration path (Task 5) --
+    // the technical per-slot phrasing is preserved for the debug/research
+    // path, where naming the exact missing slot is the more useful signal.
+    const message = viewClassification
+      ? "Add a few more photos from different angles to build the 3D model."
+      : `Missing required view(s): ${missingRequired.join(", ")}. Front, back, left, and right are all required.`;
     return NextResponse.json({
       generationId: "",
       stage: "awaiting-views",
-      message: `Missing required view(s): ${missingRequired.join(", ")}. Front, back, left, and right are all required.`,
+      message,
+      viewClassification,
       viewsProvided,
       viewsRequired: REQUIRED_VIEW_SLOTS,
       views: {},
@@ -508,6 +646,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       viewsRequired: REQUIRED_VIEW_SLOTS,
       views,
       alignment,
+      viewClassification,
     });
   }
 
@@ -520,6 +659,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       viewsRequired: REQUIRED_VIEW_SLOTS,
       views,
       alignment,
+      viewClassification,
       hull,
     });
   }
@@ -552,6 +692,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       viewsRequired: REQUIRED_VIEW_SLOTS,
       views,
       alignment,
+      viewClassification,
       hull,
     });
   }
@@ -587,6 +728,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       viewsRequired: REQUIRED_VIEW_SLOTS,
       views,
       alignment,
+      viewClassification,
       hull,
       meshRepair,
     });
@@ -604,6 +746,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       viewsRequired: REQUIRED_VIEW_SLOTS,
       views,
       alignment,
+      viewClassification,
       hull,
       meshRepair,
       meshValidation,
@@ -640,6 +783,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       viewsRequired: REQUIRED_VIEW_SLOTS,
       views,
       alignment,
+      viewClassification,
       hull,
       meshRepair,
       meshValidation,
@@ -738,6 +882,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
     viewsRequired: REQUIRED_VIEW_SLOTS,
     views,
     alignment,
+    viewClassification,
     hull,
     meshRepair,
     meshValidation,

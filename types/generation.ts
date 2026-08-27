@@ -467,6 +467,26 @@ export type MultiViewGenerationStage =
   | "smoothing-failed" // mesh smoothing crashed unexpectedly
   | "mesh-smoothed"; // every required (and any provided optional) view was processed all the way through silhouette extraction, alignment, visual-hull carving, structural component candidate detection, mesh repair, mesh validation, AND smoothing -- Three.js viewer integration isn't built yet
 
+/** Phase 22B (lib/product-generation/reconstruction/classify_views.py):
+ * present only on the zero-configuration upload path (unlabeled photos
+ * under a single "photos" field) -- reports how the backend assigned each
+ * uploaded photo to a canonical front/back/left/right/top/bottom slot,
+ * without the user ever choosing. This is internal/diagnostic
+ * information: the production UI does not need to display it (and
+ * should not describe it in implementation terms), but it is not hidden
+ * from the response either, so a debug view or future UI can inspect
+ * exactly what the backend decided and why. `slots` maps a canonical
+ * slot name to the INDEX of the uploaded photo (in the order the user
+ * selected them) that was assigned to it. */
+export interface ViewClassificationResult {
+  slots: Partial<Record<ViewSlot, number>>;
+  unassignedPhotoIndexes: number[];
+  standingCount: number;
+  flatCount: number;
+  sufficientForReconstruction: boolean;
+  warnings: string[];
+}
+
 export interface MultiViewGenerationResult {
   /** Stable id derived from the content of every provided view, in a fixed
    * slot order -- empty string when the request never got past the
@@ -477,6 +497,8 @@ export interface MultiViewGenerationResult {
   viewsProvided: ViewSlot[];
   viewsRequired: ViewSlot[];
   views: Partial<Record<ViewSlot, ViewValidation>>;
+  /** Present only on the zero-configuration (unlabeled multi-photo) upload path. */
+  viewClassification?: ViewClassificationResult;
   /** Present once Phase 3 has run successfully. */
   alignment?: AlignmentResult;
   /** Present once Phase 4 has run successfully. */
