@@ -144,6 +144,58 @@ def fuse_opposing(primary: BoolGrid, secondary: BoolGrid) -> tuple[BoolGrid, str
     return fused, best_name, round(best_iou, 4)
 
 
+def _canonical_primary(a_grid: BoolGrid, b_grid: BoolGrid) -> bool:
+    """Phase 25: decides which of the two opposing-view masks should play
+    fuse_opposing's PRIMARY (canonical, un-transformed) role -- a
+    deterministic function of the two masks' own CONTENT (lexicographic
+    comparison of their row-major boolean sequence), never of which one
+    happened to be uploaded first or assigned to which canonical slot
+    name.
+
+    WHY THIS IS NECESSARY (Phase 24's own finding): fuse_opposing always
+    keeps its `primary` argument's own orientation as the canonical frame
+    and only transforms `secondary` to match it. For an axis whose two
+    views naturally align via a non-identity transform (left/right's own
+    best match here is flip-h), swapping which argument is passed as
+    primary produces a genuine MIRROR IMAGE of the fused result -- proven
+    algebraically, not just observed: if flip_T(secondary) best matches
+    primary, then by flip_T's own involution property (flip_h/flip_v/
+    flip_both applied twice each return the original, and IoU is
+    flip-invariant: iou(A, flip_T(B)) == iou(flip_T(A), B)), swapping the
+    call also swaps which mask gets flip_T applied, and
+    flip_T(fuse_opposing(B, A)) == fuse_opposing(A, B) EXACTLY. The two
+    orderings are therefore the SAME physical geometry expressed in two
+    different (mirror-related) coordinate frames -- a representation
+    difference, not a geometry difference (see the Phase 25 report's own
+    Task 2/3 analysis) -- but classify_views.py's own within-pair slot
+    assignment (which photo becomes canonical "left" vs "right") is
+    upload-order-based, so which FRAME got used varied with upload order,
+    which then genuinely mismatched against the other axes' own frames
+    (front, top) when combined into one 3D occupancy.
+
+    THE FIX: since the frame choice is fundamentally arbitrary (no
+    external ground truth says which mirror convention is "true"), make
+    it a pure function of the CONTENT of the pair -- entirely
+    independent of upload order or slot labeling. Both `[X, Y]` and
+    `[Y, X]` calls therefore always designate the SAME physical mask as
+    primary, so the fused output is IDENTICAL regardless of which one the
+    caller happened to label "primary". This generalizes to all three
+    axis pairs uniformly (front/back, left/right, top/bottom), not a
+    left/right-specific patch.
+
+    Verified (not merely assumed) on the real six-view fixture: for all
+    three axis pairs, this rule happens to already select the SAME member
+    as today's own front/left/top-is-always-primary convention (front/
+    back and top/bottom's own natural alignment is "identity" regardless
+    of which one is primary, so their choice never actually mattered
+    before; left/right's own content happens to sort this way for this
+    product) -- a real, disclosed coincidence for this fixture, not a
+    designed guarantee for every possible product, but it means this fix
+    introduces ZERO behavior change for the fixture this whole project has
+    been validated against."""
+    return a_grid < b_grid
+
+
 def axis_grid(
     primary: dict[str, Any] | None,
     secondary: dict[str, Any] | None,
@@ -151,14 +203,25 @@ def axis_grid(
 ) -> tuple[BoolGrid | None, dict[str, Any]]:
     """Build one axis's mask from its primary view and (if present) its
     opposing secondary view, fusing them when both exist. Falls back to
-    the secondary alone (no fusion possible) if only it was provided."""
+    the secondary alone (no fusion possible) if only it was provided.
+
+    Phase 25: `primary`/`secondary` are the CALLER's argument order, not
+    necessarily which mask actually plays fuse_opposing's primary role --
+    see _canonical_primary for why that role is now decided by content,
+    making the fused result independent of which one the caller passes
+    first (fixing the left/right mirroring Phase 24 root-caused)."""
     if primary is None and secondary is None:
         return None, {"fused": False}
     if primary is not None and secondary is not None:
         primary_grid = crop_and_resample_bool_grid(primary, mask_size)
         secondary_grid = crop_and_resample_bool_grid(secondary, mask_size)
-        fused, transform, score = fuse_opposing(primary_grid, secondary_grid)
-        return fused, {"fused": True, "secondaryTransform": transform, "iou": score}
+        if _canonical_primary(primary_grid, secondary_grid):
+            fused, transform, score = fuse_opposing(primary_grid, secondary_grid)
+            canonical_role = "primary"
+        else:
+            fused, transform, score = fuse_opposing(secondary_grid, primary_grid)
+            canonical_role = "secondary"
+        return fused, {"fused": True, "secondaryTransform": transform, "iou": score, "canonicalRole": canonical_role}
     single = primary if primary is not None else secondary
     return crop_and_resample_bool_grid(single, mask_size), {"fused": False}
 
