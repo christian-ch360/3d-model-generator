@@ -69,6 +69,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from itertools import combinations
 from pathlib import Path
@@ -77,14 +78,45 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from detect_structural_protrusions import detect_protrusions  # noqa: E402
 from build_hull_descriptor import crop_and_resample_bool_grid, fuse_opposing, MASK_SIZE  # noqa: E402
-from _shared import relative_delta  # noqa: E402
+from _shared import relative_delta, unpack_bits  # noqa: E402
 from depth_calibration import view_footprint, _voxel_footprint_ratio  # noqa: E402
 
 # height:width > this -> "standing" (front/back/left/right candidate);
 # <= this -> "flat" (top/bottom candidate). See module docstring for the
 # real-fixture measurements this threshold is grounded in. Unchanged from
-# Phase 22B.
+# Phase 22B -- this is still the PRIMARY signal; see classify_bucket's own
+# docstring for how Phase 29 extends it without replacing it.
 STANDING_ASPECT_MIN = 1.0
+
+# Phase 29: a customer's phone is rarely held perfectly level -- a camera
+# tilt (or a product photographed slightly askew) rotates the silhouette
+# IN THE FRAME without changing what view it actually is. The axis-aligned
+# bbox ratio above is NOT rotation-invariant (a genuinely standing product
+# rotated ~33-35 degrees in-frame flips its own bbox from taller-than-wide
+# to wider-than-tall on the real product fixture -- measured directly, see
+# the Phase 29 investigation notes), so relying on it alone silently
+# misclassifies a moderately-tilted but otherwise perfectly valid photo.
+#
+# ELONGATION_TRUST_MIN: minimum principal-axis eigenvalue ratio (see
+# _principal_axis_signal) before trusting the axis ORIENTATION over the
+# raw bbox ratio -- a near-square/near-circular silhouette has no stable
+# principal axis (a small pixel-level change can flip which axis reads as
+# "major"), so orientation is only meaningful once the shape is clearly
+# elongated one way or the other. Measured on the real fixture: a
+# synthetic near-square shape (bbox ratio 1.04) scores ~1.05; every real
+# standing OR flat view (front/back/left/right/top/bottom, unrotated)
+# scores 1.23-1.90 -- a clear, wide margin, not a close call.
+ELONGATION_TRUST_MIN = 1.15
+
+# ORIENTATION_VERTICAL_MAX_DEG: once elongation is trusted, the natural
+# (not arbitrarily tuned) bisector between "the shape's own long axis
+# points up-down" (standing-oriented) and "points side-to-side" (flat-
+# oriented) is the angle exactly between vertical and horizontal. Measured
+# on the real fixture: every clean standing view's major axis sits within
+# ~11 degrees of vertical; every clean flat (top/bottom) view sits within
+# ~1 degree of horizontal -- a wide, safely-separated margin either side
+# of 45.
+ORIENTATION_VERTICAL_MAX_DEG = 45.0
 
 STANDING_SLOT_ORDER: tuple[str, ...] = ("front", "back", "left", "right")
 FLAT_SLOT_ORDER: tuple[str, ...] = ("top", "bottom")
@@ -97,11 +129,93 @@ FLAT_SLOT_ORDER: tuple[str, ...] = ("top", "bottom")
 PARTITION_AMBIGUITY_MARGIN = 0.05
 
 
-def classify_bucket(bbox_normalized: dict[str, float]) -> str:
+def _principal_axis_signal(record: dict[str, Any]) -> tuple[float, float] | None:
+    """Phase 29: a rotation-INVARIANT shape descriptor, derived from the
+    same full-frame grid extract_silhouette.py already writes to every
+    silhouette record (its GRID_SIZE=128 resample_mask_grid output -- not
+    cropped to the bbox, so this sees the mask in the same frame the bbox
+    itself was measured in). No new per-image computation is added
+    upstream; this only reads data the pipeline already produces.
+
+    Computes the mask's second-order image moments (the classical,
+    century-old, fully deterministic technique for shape orientation --
+    no ML, no learned weights, no search) and returns
+    (elongationRatio, majorAxisAngleFromVerticalDegrees):
+      - elongationRatio: sqrt(largest eigenvalue / smallest eigenvalue) of
+        the pixel-coordinate covariance matrix -- how elongated the shape
+        is, independent of how it's rotated in the frame.
+      - majorAxisAngleFromVerticalDegrees: the angle between the shape's
+        own dominant axis and the frame's vertical (y) axis, in [0, 90] --
+        0 means the shape's long axis points straight up-down, 90 means it
+        points straight side-to-side, regardless of the shape's absolute
+        rotation.
+    Returns None for a degenerate (empty) mask."""
+    grid_info = record["grid"]
+    w, h = grid_info["width"], grid_info["height"]
+    grid = unpack_bits(grid_info["data"], w, h)
+    n = 0
+    sx = sy = sxx = syy = sxy = 0.0
+    for gy in range(h):
+        row = grid[gy]
+        for gx in range(w):
+            if row[gx]:
+                n += 1
+                sx += gx
+                sy += gy
+                sxx += gx * gx
+                syy += gy * gy
+                sxy += gx * gy
+    if n == 0:
+        return None
+    cx, cy = sx / n, sy / n
+    mu20 = sxx / n - cx * cx
+    mu02 = syy / n - cy * cy
+    mu11 = sxy / n - cx * cy
+    trace = mu20 + mu02
+    diff = mu20 - mu02
+    disc = math.sqrt((diff / 2) ** 2 + mu11 ** 2)
+    lam_major = trace / 2 + disc
+    lam_minor = trace / 2 - disc
+    if lam_minor <= 1e-9:
+        return None
+    elongation = math.sqrt(lam_major / lam_minor)
+    theta_deg = math.degrees(0.5 * math.atan2(2 * mu11, diff)) % 180
+    angle_from_vertical = min(abs(theta_deg - 90), abs(theta_deg + 90), abs(theta_deg - 270))
+    return elongation, angle_from_vertical
+
+
+def classify_bucket(bbox_normalized: dict[str, float], record: dict[str, Any] | None = None) -> str:
+    """Standing (front/back/left/right candidate) vs flat (top/bottom
+    candidate). The bbox-ratio check (Phase 22B, unchanged) is still the
+    PRIMARY signal and the sole one when `record` is omitted (e.g. this
+    module's own boundary unit test, which deliberately exercises the raw
+    threshold with a bare bbox, no grid).
+
+    Phase 29: when a full silhouette `record` is given AND the shape is
+    elongated enough to trust an orientation reading (see
+    ELONGATION_TRUST_MIN), the rotation-invariant principal-axis
+    orientation OVERRIDES the bbox-ratio verdict -- this is what lets a
+    genuinely standing photo that was moderately tilted in-frame (camera
+    tilt, or the product photographed slightly askew) still classify
+    correctly, without weakening the check for a genuinely flat/top-down
+    shot (whose own major axis is close to horizontal regardless of any
+    in-frame tilt). For a near-square/near-circular silhouette (weak
+    elongation), orientation is not meaningful and this falls back to the
+    exact same bbox-ratio verdict as before -- a strict, backward-
+    compatible extension, not a replacement."""
     width = bbox_normalized["width"]
     height = bbox_normalized["height"]
     ratio = height / max(width, 1e-9)
-    return "standing" if ratio > STANDING_ASPECT_MIN else "flat"
+    bbox_verdict = "standing" if ratio > STANDING_ASPECT_MIN else "flat"
+
+    if record is not None:
+        signal = _principal_axis_signal(record)
+        if signal is not None:
+            elongation, angle_from_vertical = signal
+            if elongation >= ELONGATION_TRUST_MIN:
+                return "standing" if angle_from_vertical <= ORIENTATION_VERTICAL_MAX_DEG else "flat"
+
+    return bbox_verdict
 
 
 def _protrusion_score(record: dict[str, Any]) -> int:
@@ -480,7 +594,7 @@ def assign_slots(photos_in_order: list[dict[str, Any]]) -> dict[str, Any]:
     standing: list[dict[str, Any]] = []
     flat: list[dict[str, Any]] = []
     for photo in photos_in_order:
-        bucket = classify_bucket(photo["record"]["bboxNormalized"])
+        bucket = classify_bucket(photo["record"]["bboxNormalized"], photo["record"])
         (standing if bucket == "standing" else flat).append(photo)
 
     # Top/bottom resolved FIRST: the standing-pair axis-labeling
