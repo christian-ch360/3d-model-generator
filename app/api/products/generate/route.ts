@@ -643,6 +643,59 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
     }
   }
 
+  // Phase 28: admission-layer evidence-quality gate, added after that
+  // phase's own investigation found mesh validity (watertight, non-self-
+  // intersecting) is NOT sufficient to trust a reconstruction -- a single
+  // severely degraded required-view photo (background contamination,
+  // perspective distortion, heavy rotation) can still carve a perfectly
+  // valid mesh with materially wrong proportions (measured up to ~86%
+  // depth error in that investigation). Deliberately reuses signals the
+  // pipeline ALREADY computes for every request rather than adding new
+  // ones: `fusion[axis].iou` (build_hull_descriptor.py's own opposing-pair
+  // IoU, computed for front/back and left/right regardless of whether this
+  // gate exists) and `alignment.depthCalibration.fallback` (align_views.py/
+  // depth_calibration.py's own top/bottom-vs-voxel sanity check, Phase 19).
+  // Both were measured to correlate strongly with severely wrong geometry
+  // while staying clear of the real fixture's own natural opposing-pair
+  // IoU (~0.86) and of genuinely orthogonal, non-opposing pairs (~0.75-
+  // 0.78) -- see the Phase 28 investigation notes for the full evidence
+  // and threshold justification. Only the REQUIRED axes ("front" = front/
+  // back, "side" = left/right) gate the request; "top" is deliberately
+  // excluded -- a non-cuboid product's top legitimately disagreeing with
+  // its body proportions is an established, expected finding (see
+  // align_views.py's own warning text), not a photo-quality defect, and
+  // gating on it would reject valid, unusual product shapes (Task 9's own
+  // explicit concern). Runs BEFORE carve_hull.py, so a request that fails
+  // this check never pays for the comparatively expensive visual-hull
+  // carve. When redundant good photos exist for a required view, Phase
+  // 27's own best-of-N selection already prefers them (verified directly:
+  // a contaminated photo alongside 4 clean ones was excluded before this
+  // gate ever saw it) -- this gate only fires when NO combination among
+  // everything supplied was internally consistent enough to trust.
+  const REQUIRED_AXIS_IOU_TRUST_THRESHOLD = 0.7;
+  let untrustworthyEvidence = false;
+  if (!hullError && fusion) {
+    const lowConfidenceAxes = (["front", "side"] as const).filter((axis) => {
+      const iou = fusion?.[axis]?.iou;
+      return typeof iou === "number" && iou < REQUIRED_AXIS_IOU_TRUST_THRESHOLD;
+    });
+    const depthCalibrationRejected = alignment.depthCalibration?.fallback === true;
+    untrustworthyEvidence = lowConfidenceAxes.length > 0 || depthCalibrationRejected;
+  }
+
+  if (untrustworthyEvidence) {
+    return NextResponse.json({
+      generationId,
+      stage: "insufficient-trustworthy-evidence",
+      message: "Please add another clear photo from a different angle.",
+      viewsProvided,
+      viewsRequired: REQUIRED_VIEW_SLOTS,
+      views,
+      alignment,
+      viewClassification,
+    });
+  }
+
   if (!hullError) {
     // carve_hull.py reuses the vendored visual_hull.py for descriptor
     // validation, per-view sampling, and the boundary-surface mesher

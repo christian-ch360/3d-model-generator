@@ -122,13 +122,15 @@ export default function GeneratePage() {
 
   // Plain-language outcome messaging (Task 5/13): never surface a raw
   // backend stage name or technical reason on this page. "awaiting-views"
-  // (not enough usable photos yet) already carries a plain-language
-  // message from the backend when it came from auto-classification; every
-  // other non-success stage collapses to one friendly, generic message --
-  // the specific technical reason is still in `result`/the network
-  // response for anyone debugging, just never rendered here.
+  // (not enough usable photos yet) and, since Phase 28, "insufficient-
+  // trustworthy-evidence" (enough photos, but the backend couldn't trust
+  // what they show -- see route.ts's own evidence-quality gate) both
+  // already carry a plain-language message from the backend; every other
+  // non-success stage collapses to one friendly, generic message -- the
+  // specific technical reason is still in `result`/the network response
+  // for anyone debugging, just never rendered here.
   const friendlyErrorMessage =
-    result?.stage === "awaiting-views" && result.message
+    (result?.stage === "awaiting-views" || result?.stage === "insufficient-trustworthy-evidence") && result.message
       ? result.message
       : "We couldn't build a 3D model from these photos. Try uploading a few more clear, well-lit photos that show the whole product from different angles.";
 

@@ -459,6 +459,7 @@ export type MultiViewGenerationStage =
   | "views-rejected" // all required views provided, but one or more failed the admission gate
   | "silhouette-extraction-failed" // an admitted view's silhouette extraction crashed unexpectedly
   | "alignment-failed" // view alignment / dimension estimation crashed unexpectedly
+  | "insufficient-trustworthy-evidence" // Phase 28: enough views were provided and admitted, but the required-axis opposing-pair evidence (fusion[axis].iou) disagrees too much with itself, or align_views.py's own top/bottom-vs-voxel sanity check rejected the calibrated ratio -- proceeding would produce a mesh that is topologically VALID (watertight, non-self-intersecting) but measurably, materially wrong in scale/proportion. Caught here, before carve_hull.py ever runs, rather than silently shipped as a "successful" model.
   | "hull-carve-failed" // descriptor building or visual-hull carving crashed unexpectedly
   | "component-detection-failed" // structural component candidate detection crashed unexpectedly
   | "mesh-repair-failed" // the mesh-hygiene script itself crashed unexpectedly
