@@ -941,6 +941,7 @@ def build_strap_handle_assembly(
     strap_estimate: dict[str, Any] | None,
     resolution: int,
     body_max_y: int | None = None,
+    attachment_topology: str = "continuous",
 ) -> tuple[set[Voxel], dict[str, Any] | None]:
     """Phase 14 (Tasks 1/4/5/6): ONE continuous strap -> attachment ->
     handle -> attachment -> strap assembly, replacing Phase 13's two-stage
@@ -1097,11 +1098,73 @@ def build_strap_handle_assembly(
             _hill(t, 1.0, tip_half_t, tip_transition_t),
         )
 
+    # Phase 18 (Task 4/6): the strap-to-handle ATTACHMENT TRANSITION's own
+    # cross-section topology, isolated from height (height_at above is
+    # untouched by this -- the vertical dimension is already fully
+    # saturated by real headroom, verified via evidenceWeightedAssembly
+    # Fidelity=1.0 on the real fixture, so no topology variant can change
+    # it; only the RADIUS profile during the transition can differ).
+    # "continuous" is Phase 14-17's own existing behavior (a smoothstep-
+    # weighted blend, via lobe_weights/_hill) -- the control. The other
+    # three are real, distinct topologies, not relabeled duplicates:
+    _TRANSITION_STEP_BOUNDARY_T = 0.5  # the "stepped" topology's own single hard edge, midway through the tip-to-centre gap -- generic, not tuned
+
     def radius_at(t: float) -> tuple[float, float]:
         wl, wc, wr = lobe_weights(t)
-        rx = strap_rx * wl + handle_rx * wc + strap_rx * wr
-        rz = strap_rz * wl + handle_rz * wc + strap_rz * wr
-        return rx, rz
+        if attachment_topology == "continuous":
+            # CONTROL: smoothstep-weighted continuous blend (unchanged).
+            rx = strap_rx * wl + handle_rx * wc + strap_rx * wr
+            rz = strap_rz * wl + handle_rz * wc + strap_rz * wr
+            return rx, rz
+        if attachment_topology == "direct_linear":
+            # A: the SAME three lobe positions/extents, but a straight-line
+            # (not eased) ramp of radius between them -- no ease-in/ease-
+            # out at the transition boundaries.
+            def linear_ramp(x: float, centre: float, half_width: float, transition: float) -> float:
+                d = abs(x - centre)
+                if d > half_width + transition:
+                    return 0.0
+                if d > half_width:
+                    return 1.0 - (d - half_width) / transition if transition > 0 else 0.0
+                return 1.0
+
+            wl2 = linear_ramp(t, 0.0, tip_half_t, tip_transition_t)
+            wc2 = linear_ramp(t, centre_t, centre_half_t, centre_transition_t)
+            wr2 = linear_ramp(t, 1.0, tip_half_t, tip_transition_t)
+            rx = strap_rx * wl2 + handle_rx * wc2 + strap_rx * wr2
+            rz = strap_rz * wl2 + handle_rz * wc2 + strap_rz * wr2
+            return rx, rz
+        if attachment_topology == "stepped":
+            # B: a single hard step partway through each tip-to-centre gap
+            # -- full strap radius right up to the step, full handle
+            # radius immediately after, no gradual taper at all.
+            if wc > 0:
+                return handle_rx, handle_rz
+            # distance (in t) from the nearest tip lobe's own centre,
+            # normalized by the gap to the centre lobe's own edge
+            if t < centre_t:
+                gap = max(1e-6, (centre_t - centre_half_t) - tip_half_t)
+                progress = (t - tip_half_t) / gap if t > tip_half_t else 0.0
+            else:
+                gap = max(1e-6, (1.0 - tip_half_t) - (centre_t + centre_half_t))
+                progress = ((1.0 - t) - tip_half_t) / gap if (1.0 - t) > tip_half_t else 0.0
+            past_step = progress > _TRANSITION_STEP_BOUNDARY_T if 0.0 <= progress <= 1.0 else (wl > 0 or wr > 0)
+            if wl > 0 or wr > 0:
+                return (strap_rx, strap_rz) if not past_step else (handle_rx, handle_rz)
+            return handle_rx, handle_rz
+        if attachment_topology == "minimal_bridge":
+            # D: full strap radius at the tip lobes, full handle radius at
+            # the centre lobe, but the CONNECTOR between them (wherever all
+            # three weights are low) collapses to a single-voxel wire
+            # instead of any taper -- minimal material bridging the gap,
+            # not a shaped transition at all.
+            total_weight = wl + wc + wr
+            if total_weight >= 0.5:
+                rx = strap_rx * wl + handle_rx * wc + strap_rx * wr
+                rz = strap_rz * wl + handle_rz * wc + strap_rz * wr
+                return rx, rz
+            return 0.0, 0.0
+        raise ValueError(f"unknown attachment_topology: {attachment_topology!r}")
 
     # Phase 14: a genuine dip between lobes must stay genuinely EMPTY, not
     # get bridged by a thin always-drawn connector the way Phase 13's
@@ -1205,6 +1268,10 @@ def build_strap_handle_assembly(
             "centreHeadroom": round(centre_headroom, 3),
             "leftHeadroom": round(left_headroom, 3),
             "rightHeadroom": round(right_headroom, 3),
+            # Phase 18 (Task 2): which cross-section topology built this
+            # transition -- inspectable per the phase's own diagnostic
+            # requirement.
+            "attachmentTopology": attachment_topology,
         },
     }
     return voxels, report

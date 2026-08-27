@@ -112,6 +112,20 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       ? assemblyModeField
       : "phase15_symmetric";
 
+  // Phase 18: attachment cross-section topology A/B. The real-fixture
+  // experiment found no variant improves attachmentGeometry (a height-
+  // only metric already saturated by real headroom), so "continuous"
+  // (Phase 14-17's own behavior) stays selected/production; this field
+  // exists only so the experiment itself stays reproducible via the real
+  // server, not because a new default was adopted.
+  const attachmentTopologyField = formData.get("attachmentTopology");
+  const attachmentTopology =
+    attachmentTopologyField === "direct_linear" ||
+    attachmentTopologyField === "stepped" ||
+    attachmentTopologyField === "minimal_bridge"
+      ? attachmentTopologyField
+      : "continuous";
+
   const provided: Partial<Record<ViewSlot, { file: File; bytes: Buffer }>> = {};
   for (const slot of ALL_VIEW_SLOTS) {
     const entry = formData.get(slot);
@@ -432,6 +446,8 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
       silhouetteDir,
       "--assembly-mode",
       assemblyMode,
+      "--attachment-topology",
+      attachmentTopology,
     ]);
     if (carveRun.status === 0) {
       try {
@@ -448,6 +464,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<MultiViewGene
           diagonalAmbiguitiesResolved: mesh.diagonalAmbiguitiesResolved,
           meshPath: path.relative(GENERATED_ROOT, meshPath),
           assemblyMode,
+          attachmentTopology,
           components: mesh.components ?? [],
           surfaceFeaturesApplied: mesh.surfaceFeaturesApplied ?? [],
           fusion,

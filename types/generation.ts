@@ -165,6 +165,11 @@ export interface HullMeshSummary {
    * (the default, unchanged Phase 15 behavior) or "phase16_confidence_gated"
    * (the experimental branch). */
   assemblyMode?: string;
+  /** Phase 18 A/B flag -- default "continuous" reproduces Phase 14-17's
+   * own attachment cross-section exactly; the other three values are
+   * experimental variants the real-fixture experiment found do not
+   * improve attachmentGeometry, so "continuous" remains selected. */
+  attachmentTopology?: string;
   fusion?: Record<string, AxisFusionDiagnostic>;
   /** Phase 9/10: structural components (straps/handle) and surface features
    * (zipper/seams), unified -- see StructuralComponent. */

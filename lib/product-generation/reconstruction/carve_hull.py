@@ -231,6 +231,7 @@ def carve(
     surface_features_by_slot: dict[str, dict[str, Any]] | None = None,
     silhouette_records_by_slot: dict[str, dict[str, Any]] | None = None,
     assembly_mode: str = "phase15_symmetric",
+    attachment_topology: str = "continuous",
 ) -> dict[str, Any]:
     """`assembly_mode`: "phase15_symmetric" (default, reproduces Phase 15's
     exact behavior) or "phase16_confidence_gated" (Phase 16's A/B
@@ -323,7 +324,8 @@ def carve(
         # evidence (three local peaks, not one) this architecture is built
         # from.
         assembly_voxels, handle_report = build_strap_handle_assembly(
-            handle_estimate, left_strap, right_strap, strap_estimate, resolution, body_max_y=body_max_y
+            handle_estimate, left_strap, right_strap, strap_estimate, resolution, body_max_y=body_max_y,
+            attachment_topology=attachment_topology,
         )
         handle_voxels = assembly_voxels
         if handle_voxels:
@@ -475,6 +477,11 @@ def main(argv: list[str]) -> int:
         choices=["phase15_symmetric", "phase16_confidence_gated", "phase17_handle_evidence"],
         help="Phase 16 A/B flag -- default reproduces Phase 15 exactly; phase16_confidence_gated activates the experimental confidence-gated asymmetric correction",
     )
+    parser.add_argument(
+        "--attachment-topology", type=str, default="continuous",
+        choices=["continuous", "direct_linear", "stepped", "minimal_bridge"],
+        help="Phase 18 A/B flag -- default ('continuous') reproduces Phase 14-17's own cross-section transition exactly; the real-fixture experiment found no variant improves attachmentGeometry (a height-only metric, already saturated by real headroom regardless of cross-section topology), so 'continuous' remains the selected/production value",
+    )
     args = parser.parse_args(argv)
     try:
         descriptor = json.loads(args.descriptor.read_text())
@@ -492,7 +499,9 @@ def main(argv: list[str]) -> int:
                 feat_path = args.surface_features_dir / f"{slot}.features.json"
                 if feat_path.exists() and slot in silhouette_records_by_slot:
                     surface_features_by_slot[slot] = json.loads(feat_path.read_text())
-        result = carve(descriptor, surface_features_by_slot, silhouette_records_by_slot, args.assembly_mode)
+        result = carve(
+            descriptor, surface_features_by_slot, silhouette_records_by_slot, args.assembly_mode, args.attachment_topology
+        )
     except Exception as exc:  # noqa: BLE001
         print(f"error: {exc}", file=sys.stderr)
         return 2
