@@ -48,3 +48,20 @@ next-env.d.ts
 __pycache__/
 *.pyc
 lib/product-generation/img2threejs-vendor/.cache/
+
+# python virtual environments (none currently used in this repo, but
+# excluded defensively so one never gets committed accidentally)
+venv/
+.venv/
+env/
+*.egg-info/
+
+# per-run reconstruction output (each /generate or /debug/reconstruction
+# request creates a generated-products/gen-<hash>/ directory of derived
+# artifacts -- silhouettes, alignment/descriptor JSON, mesh files -- none
+# of which is source and all of which is trivially regenerable from the
+# uploaded photos; excluded since Phase 19, formalized here so it's
+# enforced automatically rather than by convention alone. Does not affect
+# generated-products/backpack-recon-test/, already tracked before this
+# convention existed.
+generated-products/gen-*/
